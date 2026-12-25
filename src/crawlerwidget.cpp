@@ -37,6 +37,8 @@
 
 #include "crawlerwidget.h"
 
+#include "aipanel.h"
+
 #include "quickfindpattern.h"
 #include "overview.h"
 #include "infoline.h"
@@ -47,6 +49,9 @@
 
 // Palette for error signaling (yellow background)
 const QPalette CrawlerWidget::errorPalette( QColor( "yellow" ) );
+
+// Default height of the AI panel
+static const int DEFAULT_AI_PANEL_SIZE = 180;
 
 // Implementation of the view context for the CrawlerWidget
 class CrawlerWidgetContext : public ViewContextInterface {
@@ -221,6 +226,7 @@ void CrawlerWidget::doSetData(
         std::shared_ptr<LogFilteredData> filtered_data )
 {
     logData_         = log_data.get();
+    sharedLogData_   = log_data;
     logFilteredData_ = filtered_data.get();
 }
 
@@ -423,6 +429,9 @@ void CrawlerWidget::applyConfiguration()
 
     logMainView->setLineNumbersVisible( config->mainLineNumbersVisible() );
     filteredView->setLineNumbersVisible( config->filteredLineNumbersVisible() );
+
+    aiPanel_->setVisible( config->isAiPanelVisible() );
+    aiPanel_->applyConfiguration();
 
     overview_.setVisible( config->isOverviewVisible() );
     logMainView->refreshOverview();
@@ -742,10 +751,35 @@ void CrawlerWidget::setup()
     addWidget( logMainView );
     addWidget( bottomWindow );
 
+    // The AI panel, under the search
+    lastFocusedView_ = logMainView;
+    connect( qApp, &QApplication::focusChanged, this,
+            [this]( QWidget*, QWidget* now ) {
+                if ( now == logMainView )
+                    lastFocusedView_ = logMainView;
+                else if ( now == filteredView )
+                    lastFocusedView_ = filteredView;
+            } );
+    aiPanel_ = new AiPanel(
+            [this]() { return lastFocusedView_->getSelection(); },
+            [this]() { return logData_->getFileName(); },
+            [this]() { return sharedLogData_.lock(); } );
+    connect( aiPanel_, &AiPanel::lineRequested, this, [this]( qint64 line ) {
+        // (the file could have been truncated since the analysis)
+        if ( line < logData_->getNbLine() )
+            logMainView->selectAndDisplayLine( static_cast<int>( line ) );
+    } );
+    addWidget( aiPanel_ );
+    // (it is hidden from the menu)
+    setCollapsible( indexOf( aiPanel_ ), false );
+    aiPanel_->setVisible(
+            Persistent<Configuration>( "settings" )->isAiPanelVisible() );
+
     // Default splitter position (usually overridden by the config file)
     QList<int> splitterSizes;
     splitterSizes += 400;
     splitterSizes += 100;
+    splitterSizes += DEFAULT_AI_PANEL_SIZE;
     setSizes( splitterSizes );
 
     // Default search checkboxes
@@ -1000,6 +1034,11 @@ void CrawlerWidget::updateEncoding()
                     encoding = Encoding::ENCODING_UTF16BE;
                     encoding_text_ = tr( "UTF-16BE" );
                     break;
+                default:
+                    // Not produced by the speculator yet: fall back safely
+                    encoding = Encoding::ENCODING_ISO_8859_1;
+                    encoding_text_ = tr( "ISO-8859-1" );
+                    break;
             }
             break;
         case Encoding::ENCODING_UTF8:
@@ -1037,6 +1076,10 @@ void CrawlerWidget::updateEncoding()
         case Encoding::ENCODING_KOI8R:
             encoding = encodingSetting_;
             encoding_text_ = tr( "Displayed as KOI8-R" );
+            break;
+        case Encoding::ENCODING_CP949:
+            encoding = encodingSetting_;
+            encoding_text_ = tr( "Displayed as CP949/EUC-KR" );
             break;
         case Encoding::ENCODING_ISO_8859_1:
         default:
@@ -1124,17 +1167,21 @@ void CrawlerWidget::SearchState::startSearch()
  */
 CrawlerWidgetContext::CrawlerWidgetContext( const char* string )
 {
-    QRegularExpression regex( "S(\\d+):(\\d+)" );
+    QRegularExpression regex( "S(\\d+):(\\d+)(?::(\\d+))?" );
     QRegularExpressionMatch match = regex.match( string );
     if ( match.hasMatch() ) {
-        sizes_ = { match.captured(1).toInt(), match.captured(2).toInt() };
+        // The size of the AI panel is missing from older sessions and
+        // null if it was hidden.
+        const int ai_size = match.captured(3).toInt();
+        sizes_ = { match.captured(1).toInt(), match.captured(2).toInt(),
+            ai_size > 0 ? ai_size : DEFAULT_AI_PANEL_SIZE };
         LOG(logDEBUG) << "sizes_: " << sizes_[0] << " " << sizes_[1];
     }
     else {
         LOG(logWARNING) << "Unrecognised view size: " << string;
 
         // Default values;
-        sizes_ = { 100, 400 };
+        sizes_ = { 100, 400, DEFAULT_AI_PANEL_SIZE };
     }
 
     QRegularExpression case_refresh_regex( "IC(\\d+):AR(\\d+)" );
@@ -1169,8 +1216,8 @@ std::string CrawlerWidgetContext::toString() const
 {
     char string[160];
 
-    snprintf( string, sizeof string, "S%d:%d:IC%d:AR%d:FF%d",
-            sizes_[0], sizes_[1],
+    snprintf( string, sizeof string, "S%d:%d:%d:IC%d:AR%d:FF%d",
+            sizes_.value( 0 ), sizes_.value( 1 ), sizes_.value( 2 ),
             ignore_case_, auto_refresh_, follow_file_ );
 
     return { string };

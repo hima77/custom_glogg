@@ -240,7 +240,8 @@ const MainWindow::EncodingList MainWindow::encoding_list[] = {
     { "&Big5" },
     { "&GB18030 / GB2312" },
     { "&Shift_JIS" },
-    { "&KOI8-R" }
+    { "&KOI8-R" },
+    { "CP949 / &EUC-KR" }
 };
 
 // Menu actions
@@ -299,6 +300,12 @@ void MainWindow::createActions()
     overviewVisibleAction->setChecked( config->isOverviewVisible() );
     connect( overviewVisibleAction, SIGNAL( toggled( bool ) ),
             this, SLOT( toggleOverviewVisibility( bool )) );
+
+    aiPanelVisibleAction = new QAction( tr("&AI panel"), this );
+    aiPanelVisibleAction->setCheckable( true );
+    aiPanelVisibleAction->setChecked( config->isAiPanelVisible() );
+    connect( aiPanelVisibleAction, SIGNAL( toggled( bool ) ),
+            this, SLOT( toggleAiPanelVisibility( bool )) );
 
     lineNumbersVisibleInMainAction =
         new QAction( tr("Line &numbers in main view"), this );
@@ -384,6 +391,7 @@ void MainWindow::createMenus()
 
     viewMenu = menuBar()->addMenu( tr("&View") );
     viewMenu->addAction( overviewVisibleAction );
+    viewMenu->addAction( aiPanelVisibleAction );
     viewMenu->addSeparator();
     viewMenu->addAction( lineNumbersVisibleInMainAction );
     viewMenu->addAction( lineNumbersVisibleInFilteredAction );
@@ -534,9 +542,9 @@ void MainWindow::options()
 // Opens the 'About' dialog box.
 void MainWindow::about()
 {
-    QMessageBox::about(this, tr("About glogg"),
-            tr("<h2>glogg " GLOGG_VERSION "</h2>"
-                "<p>A fast, advanced log explorer."
+    QMessageBox::about(this, tr("About custom_glogg"),
+            tr("<h2>custom_glogg " GLOGG_VERSION "</h2>"
+                "<p>A fast, advanced log explorer (based on glogg)."
 #ifdef GLOGG_COMMIT
                 "<p>Built " GLOGG_DATE " from " GLOGG_COMMIT
 #endif
@@ -558,8 +566,12 @@ void MainWindow::encodingChanged( QAction* action )
             break;
 
     LOG(logDEBUG) << "encodingChanged, encoding " << i;
-    currentCrawlerWidget()->setEncoding( static_cast<Encoding>( i ) );
-    updateInfoLine();
+
+    // There is nothing to change if no file is open
+    if ( auto current = currentCrawlerWidget() ) {
+        current->setEncoding( static_cast<Encoding>( i ) );
+        updateInfoLine();
+    }
 }
 
 void MainWindow::toggleOverviewVisibility( bool isVisible )
@@ -567,6 +579,14 @@ void MainWindow::toggleOverviewVisibility( bool isVisible )
     std::shared_ptr<Configuration> config =
         Persistent<Configuration>( "settings" );
     config->setOverviewVisible( isVisible );
+    emit optionsChanged();
+}
+
+void MainWindow::toggleAiPanelVisibility( bool isVisible )
+{
+    std::shared_ptr<Configuration> config =
+        Persistent<Configuration>( "settings" );
+    config->setAiPanelVisible( isVisible );
     emit optionsChanged();
 }
 
@@ -758,7 +778,7 @@ void MainWindow::newVersionNotification( const QString& new_version )
         new_version.toStdString() << " )";
 
     QMessageBox msgBox;
-    msgBox.setText( QString( "A new version of glogg (%1) is available for download <p>"
+    msgBox.setText( QString( "A new version of custom_glogg (%1) is available for download <p>"
                 "<a href=\"http://glogg.bonnefon.org/download.html\">http://glogg.bonnefon.org/download.html</a>" 
                 ).arg( new_version ) );
     msgBox.exec();
@@ -896,7 +916,7 @@ void MainWindow::updateTitleBar( const QString& file_name )
         shownName = strippedName( file_name );
 
     setWindowTitle(
-            tr("%1 - %2").arg(shownName).arg(tr("glogg"))
+            tr("%1 - %2").arg(shownName).arg(tr("custom_glogg"))
 #ifdef GLOGG_COMMIT
             + " (dev build " GLOGG_VERSION ")"
 #endif

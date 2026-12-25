@@ -23,6 +23,9 @@
 #include <QFont>
 #include <QSettings>
 
+#include <QMap>
+#include <QString>
+
 #include "persistable.h"
 
 // Type of regexp to use for searches
@@ -83,6 +86,22 @@ class Configuration : public Persistable {
     void setFilteredLineNumbersVisible( bool lineNumbersVisible )
     { lineNumbersVisibleInFiltered_ = lineNumbersVisible; }
 
+    // AI panel
+    bool isAiPanelVisible() const
+    { return aiPanelVisible_; }
+    void setAiPanelVisible( bool isVisible )
+    { aiPanelVisible_ = isVisible; }
+    // Tool used (value of AiCli::Provider)
+    int aiProvider() const
+    { return aiProvider_; }
+    void setAiProvider( int provider )
+    { aiProvider_ = provider; }
+    // Model used for each tool, empty for its default
+    QString aiModel( int provider ) const
+    { return aiModels_.value( provider ); }
+    void setAiModel( int provider, const QString& model )
+    { aiModels_[provider] = model; }
+
     // Default settings for new views
     bool isSearchAutoRefreshDefault() const
     { return searchAutoRefresh_; }
@@ -111,6 +130,11 @@ class Configuration : public Persistable {
     bool overviewVisible_;
     bool lineNumbersVisibleInMain_;
     bool lineNumbersVisibleInFiltered_;
+
+    // AI panel
+    bool aiPanelVisible_;
+    int aiProvider_;
+    QMap<int, QString> aiModels_;
 
     // Default settings for new views
     bool searchAutoRefresh_;

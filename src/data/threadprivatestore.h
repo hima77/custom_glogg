@@ -54,6 +54,14 @@ class ThreadPrivateStore
     void set( const T& value )
     { data_[threadIndex()] = value; }
 
+    // Overwrite the value of every thread.
+    // NOT thread-safe: the caller must exclude all concurrent accesses.
+    void setAll( const T& value )
+    {
+        for ( int i=0; i<MAX_THREADS; ++i )
+            data_[i] = value;
+    }
+
   private:
     // Nb of threads that have registered
     int nb_threads_;

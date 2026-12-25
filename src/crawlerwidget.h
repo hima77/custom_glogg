@@ -21,6 +21,8 @@
 #ifndef CRAWLERWIDGET_H
 #define CRAWLERWIDGET_H
 
+#include <memory>
+
 #include <QSplitter>
 #include <QComboBox>
 #include <QPushButton>
@@ -39,6 +41,7 @@
 #include "overview.h"
 #include "loadingstatus.h"
 
+class AiPanel;
 class InfoLine;
 class QuickFindPattern;
 class SavedSearches;
@@ -247,6 +250,10 @@ class CrawlerWidget : public QSplitter,
     QCheckBox*      ignoreCaseCheck;
     QCheckBox*      searchRefreshCheck;
     OverviewWidget* overviewWidget_;
+    AiPanel*        aiPanel_;
+
+    // View (main or filtered) that had the focus last
+    AbstractLogView* lastFocusedView_;
 
     QVBoxLayout*    bottomMainLayout;
     QHBoxLayout*    searchLineLayout;
@@ -261,6 +268,8 @@ class CrawlerWidget : public QSplitter,
     std::shared_ptr<QuickFindPattern> quickFindPattern_;
 
     LogData*        logData_;
+    // Same, to share it with a thread
+    std::weak_ptr<const LogData> sharedLogData_;
     LogFilteredData* logFilteredData_;
 
     qint64          logFileSize_;

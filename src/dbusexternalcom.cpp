@@ -23,7 +23,7 @@
 
 #include "log.h"
 
-static const char* DBUS_SERVICE_NAME = "org.bonnefon.glogg";
+static const char* DBUS_SERVICE_NAME = "org.bonnefon.custom_glogg";
 
 DBusExternalCommunicator::DBusExternalCommunicator()
 {
@@ -60,7 +60,7 @@ ExternalInstance* DBusExternalCommunicator::otherInstance() const
         return static_cast<ExternalInstance*>( new DBusExternalInstance() );
     }
     catch ( CantCreateExternalErr ) {
-        LOG(logINFO) << "Cannot find external D-Bus correspondant, we are the only glogg out there.";
+        LOG(logINFO) << "Cannot find external D-Bus correspondant, we are the only custom_glogg out there.";
         return nullptr;
     }
 }

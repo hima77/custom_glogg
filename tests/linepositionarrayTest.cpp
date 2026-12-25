@@ -182,3 +182,61 @@ TEST_F( LinePositionArrayBigConcat, SimpleBigConcat ) {
     ASSERT_THAT( line_array[2], Eq( UINT32_MAX + 10 ) );
     ASSERT_THAT( line_array[3], Eq( UINT32_MAX + 30 ) );
 }
+
+TEST_F( LinePositionArraySmall, FakeLFCanBeTheOnlyLine ) {
+    LinePositionArray array;
+    array.append( 5 );
+    array.setFakeFinalLF();
+    array.append( 9 );
+
+    ASSERT_THAT( array.size(), Eq( 1 ) );
+    ASSERT_THAT( array[0], Eq( 9 ) );
+}
+
+TEST_F( LinePositionArraySmall, CacheIsNotKeptWhenReplaced ) {
+    ASSERT_THAT( line_array[1], Eq( 8 ) );
+
+    line_array = LinePositionArray();
+    for ( int i = 1; i <= 10; ++i )
+        line_array.append( i * 1000 );
+
+    ASSERT_THAT( line_array[2], Eq( 3000 ) );
+}
+
+TEST_F( LinePositionArraySmall, CacheIsNotKeptWhenFakeLFIsRemoved ) {
+    line_array.setFakeFinalLF();
+    ASSERT_THAT( line_array[5], Eq( 20020 ) );
+
+    // Coded on a different size
+    line_array.append( 21000 );
+    line_array.append( 21010 );
+    ASSERT_THAT( line_array[6], Eq( 21010 ) );
+}
+
+// The fake LF is the first position stored on 64 bits
+class LinePositionArrayFakeLFAcross4G: public testing::TestWithParam<int> {
+};
+
+TEST_P( LinePositionArrayFakeLFAcross4G, FakeLFIsReplaced ) {
+    const uint64_t limit = 1ULL << 32;
+    const int nb_small = GetParam();
+
+    LinePositionArray array;
+    for ( int i = 0; i < nb_small; ++i )
+        array.append( limit - ( nb_small - i ) * 100 );
+    array.append( limit + 50 );
+    array.setFakeFinalLF();
+
+    for ( int i = 0; i < 1000; ++i )
+        array.append( limit + 120 + i * 200 );
+
+    ASSERT_THAT( array.size(), Eq( nb_small + 1000 ) );
+    for ( int i = 0; i < nb_small; ++i )
+        ASSERT_THAT( array[i], Eq( limit - ( nb_small - i ) * 100 ) );
+    for ( int i = 0; i < 1000; ++i )
+        ASSERT_THAT( array[nb_small + i], Eq( limit + 120 + i * 200 ) );
+}
+
+// No block32, one in progress, one just finished
+INSTANTIATE_TEST_CASE_P( BlockStates, LinePositionArrayFakeLFAcross4G,
+        testing::Values( 0, 2, 255, 256, 257 ) );

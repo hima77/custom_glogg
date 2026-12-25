@@ -73,11 +73,11 @@ int main(int argc, char *argv[])
     TLogLevel logLevel = logWARNING;
 
     try {
-        po::options_description desc("Usage: glogg [options] [files]");
+        po::options_description desc("Usage: custom_glogg [options] [files]");
         desc.add_options()
             ("help,h", "print out program usage (this message)")
-            ("version,v", "print glogg's version information")
-            ("multi,m", "allow multiple instance of glogg to run simultaneously (use together with -s)")
+            ("version,v", "print custom_glogg's version information")
+            ("multi,m", "allow multiple instance of custom_glogg to run simultaneously (use together with -s)")
             ("load-session,s", "load the previous session (default when no file is passed)")
             ("new-session,n", "do not load the previous session (default when a file is passed)")
 #ifdef _WIN32
@@ -160,7 +160,7 @@ int main(int argc, char *argv[])
     if ( log_to_file )
     {
         char file_name[255];
-        snprintf( file_name, sizeof file_name, "glogg_%d.log", getpid() );
+        snprintf( file_name, sizeof file_name, "custom_glogg_%d.log", getpid() );
         FILE* file = fopen(file_name, "w");
         Output2FILE::Stream() = file;
     }
@@ -199,7 +199,7 @@ int main(int argc, char *argv[])
     LOG(logDEBUG) << "externalInstance = " << externalInstance;
     if ( ( ! multi_instance ) && externalInstance ) {
         uint32_t version = externalInstance->getVersion();
-        LOG(logINFO) << "Found another glogg (version = "
+        LOG(logINFO) << "Found another custom_glogg (version = "
             << std::setbase(16) << version << ")";
 
         for ( const auto& filename: filenames ) {
@@ -277,11 +277,11 @@ int main(int argc, char *argv[])
 
 static void print_version()
 {
-    cout << "glogg " GLOGG_VERSION "\n";
+    cout << "custom_glogg " GLOGG_VERSION "\n";
 #ifdef GLOGG_COMMIT
     cout << "Built " GLOGG_DATE " from " GLOGG_COMMIT "\n";
 #endif
-    cout << "Copyright (C) 2009, 2010, 2011, 2012, 2013, 2014, 2015 Nicolas Bonnefon and other contributors\n";
+    cout << "Based on glogg, Copyright (C) 2009, 2010, 2011, 2012, 2013, 2014, 2015 Nicolas Bonnefon and other contributors\n";
     cout << "This is free software.  You may redistribute copies of it under the terms of\n";
     cout << "the GNU General Public License <http://www.gnu.org/licenses/gpl.html>.\n";
     cout << "There is NO WARRANTY, to the extent permitted by law.\n";

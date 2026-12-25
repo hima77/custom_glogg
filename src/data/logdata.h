@@ -72,6 +72,8 @@ class LogData : public AbstractLogData {
     // Returns the last modification date for the file.
     // Null if the file is not on disk.
     QDateTime getLastModifiedDate() const;
+    // Returns the name of the attached file, empty if there is none.
+    QString getFileName() const;
     // Throw away all the file data and reload/reindex.
     void reload();
 

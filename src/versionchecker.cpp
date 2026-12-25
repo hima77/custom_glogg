@@ -92,7 +92,7 @@ void VersionChecker::startCheck()
 
             QNetworkRequest request;
             request.setUrl( QUrl( VERSION_URL ) );
-            request.setRawHeader( "User-Agent", "glogg-" GLOGG_VERSION " (" GLOGG_OS ")" );
+            request.setRawHeader( "User-Agent", "custom_glogg-" GLOGG_VERSION " (" GLOGG_OS ")" );
             manager_.get( request );
         }
         else

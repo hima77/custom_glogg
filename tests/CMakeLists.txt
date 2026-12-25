@@ -89,6 +89,17 @@ set(glogg_SOURCES
     ../src/data/compressedlinestorage.cpp
     ../src/mainwindow.cpp
     ../src/crawlerwidget.cpp
+    ../src/aicli.cpp
+    ../src/aipanel.cpp
+    ../src/analysisreport.cpp
+    ../src/analysisview.cpp
+    ../src/gzip.cpp
+    ../src/logclock.cpp
+    ../src/repetition.cpp
+    ../src/scenariolist.cpp
+    ../src/sequencediagram.cpp
+    ../src/usbanalysis.cpp
+    ../src/usblogextractor.cpp
     ../src/abstractlogview.cpp
     ../src/logmainview.cpp
     ../src/filteredview.cpp
@@ -132,6 +143,8 @@ set(glogg_UTESTS
     watchtowerTest.cpp
     linepositionarrayTest.cpp
     encodingspeculatorTest.cpp
+    aicliTest.cpp
+    usbanalysisTest.cpp
 )
 
 # Integration tests

@@ -88,6 +88,7 @@ class MainWindow : public QMainWindow
 
     // Change the view settings
     void toggleOverviewVisibility( bool isVisible );
+    void toggleAiPanelVisibility( bool isVisible );
     void toggleMainLineNumbersVisibility( bool isVisible );
     void toggleFilteredLineNumbersVisibility( bool isVisible );
 
@@ -191,6 +192,7 @@ class MainWindow : public QMainWindow
     QAction *selectAllAction;
     QAction *findAction;
     QAction *overviewVisibleAction;
+    QAction *aiPanelVisibleAction;
     QAction *lineNumbersVisibleInMainAction;
     QAction *lineNumbersVisibleInFilteredAction;
     QAction *followAction;

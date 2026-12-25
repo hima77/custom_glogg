@@ -198,7 +198,18 @@ void CompressedLinePositionStorage::move_from(
     block_pointer_   = orig.block_pointer_;
     previous_block_pointer_ = orig.previous_block_pointer_;
 
-    orig.nb_lines_   = 0;
+    // Leave the original empty but usable
+    orig.block32_index_.clear();
+    orig.block64_index_.clear();
+    orig.nb_lines_        = 0;
+    orig.first_long_line_ = UINT32_MAX;
+    orig.current_pos_     = 0;
+    orig.block_pointer_   = nullptr;
+    orig.previous_block_pointer_ = nullptr;
+
+    // The cached pointers refer to blocks we don't own anymore
+    invalidate_cache();
+    orig.invalidate_cache();
 }
 
 // Move constructor
@@ -300,14 +311,19 @@ void CompressedLinePositionStorage::append( uint64_t pos )
             char* block = block32_index_[block_index];
             // We allocate extra space for the last element in case it
             // is replaced by an absolute value in the future (following a pop_back)
-            size_t new_size = ( previous_block_pointer_
-                    + sizeof( uint16_t ) + sizeof( uint32_t ) ) - block;
-            void* new_location = realloc( block, new_size );
-            if ( new_location )
-                block32_index_[block_index] = static_cast<char*>( new_location );
+            const ptrdiff_t previous_offset = previous_block_pointer_ - block;
+            size_t new_size = previous_offset
+                    + sizeof( uint16_t ) + sizeof( uint32_t );
+            char* new_location = static_cast<char*>( realloc( block, new_size ) );
+            // If shrinking fails, the original block is still valid
+            if ( new_location == nullptr )
+                new_location = block;
+            block32_index_[block_index] = new_location;
 
             block_pointer_ = nullptr;
-            previous_block_pointer_ = static_cast<char*>( new_location ) + ( previous_block_pointer_ - block );
+            previous_block_pointer_ = new_location + previous_offset;
+            // The block might have moved
+            invalidate_cache();
         }
     }
     else {
@@ -319,14 +335,19 @@ void CompressedLinePositionStorage::append( uint64_t pos )
             char* block = block64_index_[block_index];
             // We allocate extra space for the last element in case it
             // is replaced by an absolute value in the future (following a pop_back)
-            size_t new_size = ( previous_block_pointer_
-                    + sizeof( uint16_t ) + sizeof( uint64_t ) ) - block;
-            void* new_location = realloc( block, new_size );
-            if ( new_location )
-                block64_index_[block_index] = static_cast<char*>( new_location );
+            const ptrdiff_t previous_offset = previous_block_pointer_ - block;
+            size_t new_size = previous_offset
+                    + sizeof( uint16_t ) + sizeof( uint64_t );
+            char* new_location = static_cast<char*>( realloc( block, new_size ) );
+            // If shrinking fails, the original block is still valid
+            if ( new_location == nullptr )
+                new_location = block;
+            block64_index_[block_index] = new_location;
 
             block_pointer_ = nullptr;
-            previous_block_pointer_ = static_cast<char*>( new_location ) + ( previous_block_pointer_ - block );
+            previous_block_pointer_ = new_location + previous_offset;
+            // The block might have moved
+            invalidate_cache();
         }
     }
 }
@@ -395,8 +416,23 @@ void CompressedLinePositionStorage::append_list(
 // template<int BLOCK_SIZE>
 void CompressedLinePositionStorage::pop_back()
 {
-    // Removing the last entered data, there are two cases
-    if ( previous_block_pointer_ ) {
+    assert( nb_lines_ > 0 );
+
+    // Removing the last entered data, there are three cases
+    if ( first_long_line_ == nb_lines_ - 1 ) {
+        // The last entry is the first "big" one: it has created the first
+        // block64, whatever the state of the last block32. We remove it and
+        // go back to appending to the block32 (if it is not finished).
+        assert( block64_index_.size() == 1 );
+
+        free( block64_index_.back() );
+        block64_index_.pop_back();
+        first_long_line_ = UINT32_MAX;
+
+        block_pointer_ = previous_block_pointer_;
+        previous_block_pointer_ = nullptr;
+    }
+    else if ( previous_block_pointer_ ) {
         // The last append was a normal entry in an existing block,
         // so we can just revert the pointer
         block_pointer_ = previous_block_pointer_;
@@ -426,6 +462,9 @@ void CompressedLinePositionStorage::pop_back()
         block_pointer_ = nullptr;
     }
 
+    // The entry removed might be cached
+    invalidate_cache();
+
     --nb_lines_;
-    current_pos_ = at( nb_lines_ - 1 );
+    current_pos_ = ( nb_lines_ > 0 ) ? at( nb_lines_ - 1 ) : 0;
 }

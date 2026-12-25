@@ -5,7 +5,7 @@
 # Debug builds: qmake CONFIG+=debug
 # Release builds: qmake
 
-TARGET = glogg
+TARGET = custom_glogg
 TEMPLATE = app
 
 QT += network
@@ -29,6 +29,17 @@ SOURCES += \
     src/data/compressedlinestorage.cpp \
     src/mainwindow.cpp \
     src/crawlerwidget.cpp \
+    src/aicli.cpp \
+    src/aipanel.cpp \
+    src/analysisreport.cpp \
+    src/analysisview.cpp \
+    src/gzip.cpp \
+    src/logclock.cpp \
+    src/repetition.cpp \
+    src/scenariolist.cpp \
+    src/sequencediagram.cpp \
+    src/usbanalysis.cpp \
+    src/usblogextractor.cpp \
     src/abstractlogview.cpp \
     src/logmainview.cpp \
     src/filteredview.cpp \
@@ -71,6 +82,17 @@ HEADERS += \
     src/session.h \
     src/viewinterface.h \
     src/crawlerwidget.h \
+    src/aicli.h \
+    src/aipanel.h \
+    src/analysisreport.h \
+    src/analysisview.h \
+    src/gzip.h \
+    src/logclock.h \
+    src/repetition.h \
+    src/scenariolist.h \
+    src/sequencediagram.h \
+    src/usbanalysis.h \
+    src/usblogextractor.h \
     src/logmainview.h \
     src/log.h \
     src/filteredview.h \
@@ -112,7 +134,8 @@ isEmpty(BOOST_PATH) {
       LIBS += -L/usr/local/lib -lboost_program_options-mt
     }
     else {
-      LIBS += -lboost_program_options
+      # e.g. BOOST_LIB_SUFFIX=-mt-x64 for Fedora's MinGW Boost
+      LIBS += -lboost_program_options$$BOOST_LIB_SUFFIX
     }
 }
 else {
@@ -143,7 +166,8 @@ else {
     # For Windows icon
     RC_ICONS = glogg48.ico
     QMAKE_TARGET_COMPANY = "Nicolas Bonnefon"
-    QMAKE_TARGET_DESCRIPTION = "glogg - the fast, smart log explorer"
+    QMAKE_TARGET_DESCRIPTION = "custom_glogg - the fast, smart log explorer (based on glogg)"
+    QMAKE_TARGET_PRODUCT = "custom_glogg"
 }
 
 RESOURCES = glogg.qrc
@@ -200,7 +224,7 @@ UI_DIR = $${OUT_PWD}/.ui/$${DESTDIR}-shared
 # Debug symbols even in release build
 QMAKE_CXXFLAGS = -g
 
-CONFIG += c++11
+CONFIG += c++14
 
 # Extra compiler arguments
 # QMAKE_CXXFLAGS += -Weffc++
@@ -232,20 +256,25 @@ macx {
     QMAKE_INFO_PLIST = Info.plist
 }
 
-# Official builds can be generated with `qmake VERSION="1.2.3"'
-isEmpty(VERSION):system(date >/dev/null) {
-    system([ -f .tarball-version ]) {
-        QMAKE_CXXFLAGS += -DGLOGG_VERSION=\\\"`cat .tarball-version`\\\"
+# Official builds can be generated with `qmake GLOGG_VERSION="1.2.3"'
+# (VERSION="1.2.3" is still accepted for backward compatibility)
+isEmpty(GLOGG_VERSION):!isEmpty(VERSION): GLOGG_VERSION = $$VERSION
+isEmpty(GLOGG_VERSION) {
+    exists($$PWD/.tarball-version) {
+        GLOGG_VERSION = $$cat($$PWD/.tarball-version)
     }
     else {
-        QMAKE_CXXFLAGS += -DGLOGG_DATE=\\\"`date +'\"%F\"'`\\\"
-        QMAKE_CXXFLAGS += -DGLOGG_VERSION=\\\"`git describe`\\\"
-        QMAKE_CXXFLAGS += -DGLOGG_COMMIT=\\\"`git rev-parse --short HEAD`\\\"
+        GLOGG_VERSION = $$system(git -C $$PWD describe --tags --always 2>/dev/null)
+        GLOGG_COMMIT = $$system(git -C $$PWD rev-parse --short HEAD 2>/dev/null)
+        !isEmpty(GLOGG_COMMIT) {
+            DEFINES += GLOGG_COMMIT=\\\"$$GLOGG_COMMIT\\\"
+            DEFINES += GLOGG_DATE=\\\"$$system(date +%F)\\\"
+        }
     }
 }
-else {
-    QMAKE_CXXFLAGS += -DGLOGG_VERSION=\\\"$$VERSION\\\"
-}
+isEmpty(GLOGG_VERSION): GLOGG_VERSION = unknown
+DEFINES += GLOGG_VERSION=\\\"$$GLOGG_VERSION\\\"
+message("glogg version: $$GLOGG_VERSION")
 
 # Optional features (e.g. CONFIG+=no-dbus)
 system(pkg-config --exists Qt5DBus):!no-dbus {

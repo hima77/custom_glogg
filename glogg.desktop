@@ -1,7 +1,7 @@
 [Desktop Entry]
-Name=glogg
+Name=custom_glogg
 GenericName=Log file browser
-Exec=glogg %F
+Exec=custom_glogg %F
 Icon=glogg
 Type=Application
 Comment=A smart interactive log explorer.
@@ -11,9 +11,9 @@ MimeType=text/plain;
 Actions=Session;NewInstance;
 
 [Desktop Action Session]
-Exec=glogg --load-session %F
+Exec=custom_glogg --load-session %F
 Name=Open With Previous Session
 
 [Desktop Action NewInstance]
-Exec=glogg --multi %F
-Name=Open In A New glogg Window
+Exec=custom_glogg --multi %F
+Name=Open In A New custom_glogg Window

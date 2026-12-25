@@ -120,6 +120,10 @@ class CompressedLinePositionStorage
     // Utility for move ctor/assign
     void move_from( CompressedLinePositionStorage&& orig );
     void free_blocks();
+    // Forget the last positions read by all threads. Must be called each time
+    // a block is freed, moved or rewritten, as the cache points inside blocks.
+    void invalidate_cache()
+    { last_read_.setAll( Cache() ); }
 
     // The two indexes
     std::vector<char*> block32_index_;

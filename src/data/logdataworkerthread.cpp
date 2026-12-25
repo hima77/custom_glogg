@@ -52,6 +52,11 @@ qint64 IndexingData::getPosForLine( LineNumber line ) const
 {
     QMutexLocker locker( &dataMutex_ );
 
+    // The index might have been cleared (file reloaded or truncated) since
+    // the caller checked the number of lines.
+    if ( line >= static_cast<LineNumber>( linePosition_.size() ) )
+        return 0;
+
     return linePosition_.at( line );
 }
 

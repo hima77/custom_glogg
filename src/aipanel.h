@@ -1,0 +1,196 @@
+/*
+ * This file is part of custom_glogg, which is based on glogg.
+ *
+ * glogg is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * glogg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with glogg.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+
+#ifndef AIPANEL_H
+#define AIPANEL_H
+
+#include <functional>
+#include <memory>
+
+#include <QElapsedTimer>
+#include <QList>
+#include <QProcess>
+#include <QTemporaryDir>
+#include <QTextDecoder>
+#include <QTimer>
+#include <QWidget>
+
+#include "aicli.h"
+#include "usbanalysis.h"
+
+class QComboBox;
+class QLabel;
+class QPlainTextEdit;
+class QToolButton;
+class LogData;
+class ScenarioBox;
+struct AnalysisReport;
+
+// Process run in its own process group (on Unix), so that it can be stopped
+// with all its children: the tools are often wrappers around other processes.
+class AiProcess : public QProcess
+{
+  Q_OBJECT
+
+  public:
+    // Ask the process and its children to exit
+    void requestStop();
+    // Kill the process and its children
+    void forceStop();
+    // Stop and wait for the end
+    void stopAndWait();
+
+  protected:
+    void setupChildProcess() override;
+};
+
+// Panel used to ask questions about the log to an external AI tool.
+// It is made of a prompt (left) and the result (right).
+//
+// The prompt can also be a USB scenario to look for. The analysis is then done in
+// several steps: the USB lines are extracted from the log (without AI), the AI
+// looks for the occurrences of the scenario, the user chooses one if there are
+// several, and the AI describes it. It is also possible to do it without any
+// scenario: the AI traces back the sequences from the log, and guesses it.
+class AiPanel : public QWidget
+{
+  Q_OBJECT
+
+  public:
+    typedef std::function<QString()> TextProvider;
+    typedef std::function<std::shared_ptr<const LogData>()> LogProvider;
+
+    // The functions passed are called when a prompt is run to get the text
+    // selected in the log, the name of the log file, and the log itself.
+    AiPanel( TextProvider selection, TextProvider log_file, LogProvider log,
+            QWidget* parent = nullptr );
+    ~AiPanel();
+
+  public slots:
+    // Reload the tool and model from the configuration
+    void applyConfiguration();
+
+  signals:
+    // The user wants to see this line of the log
+    void lineRequested( qint64 line );
+
+  protected:
+    void showEvent( QShowEvent* event ) override;
+    bool eventFilter( QObject* object, QEvent* event ) override;
+
+  private slots:
+    // Look for the selected tool and get its version
+    void detect();
+    void providerChanged();
+    void modelChanged();
+    void run();
+    void stop();
+
+    void detectionFinished();
+    void readOutput();
+    void runFinished( int exit_code, QProcess::ExitStatus status );
+    void runError( QProcess::ProcessError error );
+    void updateElapsedTime();
+
+    void contextChanged();
+    void scenarioChosen( int index );
+    void extractionProgressed( int percent );
+    void extractionFinished();
+    void showDiagram();
+    void showSteps();
+    // Look for the repetitions in the whole log, without AI
+    void findLogRepetitions();
+
+  private:
+    // What is being done
+    enum class Phase { Idle, Question, Extraction, Search, Choice, Analysis };
+
+    AiCli::Provider provider() const;
+    // Empty for the default model
+    QString model() const;
+    void loadModels();
+    void updateState();
+    void appendResult( const QString& text );
+    void endRun( const QString& status );
+    void startProcess( const QStringList& arguments, const QString& prompt );
+
+    // Scenario
+    void loadScenarios();
+    // The scenario is empty to trace it back from the log
+    void startScenario( const QString& scenario );
+    // Read the log, for a scenario or for the repetitions
+    void startExtraction( std::shared_ptr<const LogData> log );
+    void showRepetitions( const UsbTimeline& timeline );
+    // Ask the AI for the current phase, with what was wrong the first time
+    void askScenario( const QString& previous_error = QString() );
+    void answerReceived();
+    void chooseOccurrence();
+    void analyse( const UsbAnalysis::Occurrence& occurrence );
+    void finishScenario( const UsbAnalysis::Result& result );
+    void showWindow( bool diagram );
+
+    TextProvider getSelection_;
+    TextProvider getLogFile_;
+    LogProvider getLog_;
+
+    QComboBox* providerBox_;
+    QComboBox* modelBox_;
+    QToolButton* detectButton_;
+    QLabel* statusLabel_;
+    QComboBox* contextBox_;
+    ScenarioBox* scenarioBox_;
+    QToolButton* diagramButton_;
+    QToolButton* stepsButton_;
+    QToolButton* repetitionsButton_;
+    QToolButton* runButton_;
+    QToolButton* stopButton_;
+    QPlainTextEdit* promptEdit_;
+    QPlainTextEdit* resultView_;
+
+    // Path of the detected tool, empty if there is none
+    QString executable_;
+    bool detected_ = false;
+
+    AiProcess detectProcess_;
+    QTimer detectTimeout_;
+
+    AiProcess runProcess_;
+    Phase phase_ = Phase::Idle;
+    bool stopRequested_ = false;
+    bool outputReceived_ = false;
+    std::unique_ptr<QTextDecoder> decoder_;
+    // The tools are run from an empty directory
+    std::unique_ptr<QTemporaryDir> workingDirectory_;
+    QElapsedTimer elapsed_;
+    QTimer elapsedTimer_;
+
+    // Current scenario
+    std::unique_ptr<UsbLogExtractor> extractor_;
+    std::shared_ptr<AnalysisReport> current_;
+    QList<UsbAnalysis::Occurrence> occurrences_;
+    QString answer_;
+    bool retried_ = false;
+    // Of the part of the log given to the AI
+    QList<Repetition> repetitions_;
+
+    // Last successful analysis, and where it has been saved
+    std::shared_ptr<const AnalysisReport> report_;
+    QString reportDirectory_;
+};
+
+#endif

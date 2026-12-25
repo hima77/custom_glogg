@@ -1,0 +1,533 @@
+/*
+ * This file is part of custom_glogg, which is based on glogg.
+ *
+ * glogg is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * glogg is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with glogg.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+
+#include "usblogextractor.h"
+
+#include <algorithm>
+
+#include <QDate>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+
+#include "data/logdata.h"
+#include "gzip.h"
+#include "log.h"
+
+//
+// Lanes
+//
+
+namespace UsbLanes {
+
+const QList<UsbLane>& all()
+{
+    static const QString driver = QStringLiteral( "Driver" );
+    static const QString native = QStringLiteral( "Native" );
+    static const QString hal = QStringLiteral( "USB HAL" );
+    static const QString framework = QStringLiteral( "USB Framework" );
+    static const QString app = QStringLiteral( "App" );
+
+    static const QList<UsbLane> lanes = {
+        { "port", "Port driver (ccic / typec)", driver },
+        { "usb_notify", "usb_notify", driver },
+        { "udc", "UDC (dwc3)", driver },
+        { "configfs", "configfs (composite / android_work)", driver },
+        { "battery", "sec_battery / charger", driver },
+        { "host", "Host controller (xHCI / hub)", driver },
+        { "init", "init", native },
+        { "adbd", "adbd", native },
+        { "hal", "USB HAL", hal },
+        { "gadget_hal", "USB Gadget HAL", hal },
+        { "port_manager", "UsbPortManager", framework },
+        { "usb_service", "UsbService", framework },
+        { "device_manager", "UsbDeviceManager", framework },
+        { "host_manager", "UsbHostManager", framework },
+        { "restrictor", "UsbHostRestrictor", framework },
+        { "usb_ui", "UsbUI", framework },
+        { "adb_service", "AdbService", framework },
+        { "adb_debugging", "AdbDebuggingManager", framework },
+        { "mtp", "MtpService", app },
+        { "app", "App / others", app },
+    };
+
+    return lanes;
+}
+
+const UsbLane* find( const QString& id )
+{
+    for ( const UsbLane& lane : all() )
+        if ( lane.id == id )
+            return &lane;
+
+    return nullptr;
+}
+
+const QStringList& mandatory()
+{
+    static const QStringList lanes = { "port", "udc", "configfs", "hal",
+        "port_manager", "usb_service", "device_manager" };
+    return lanes;
+}
+
+}
+
+namespace {
+
+// Lane for a logcat line, empty if it is not related to USB
+QString laneFromLogcat( const QString& tag, const QString& message )
+{
+    static const QHash<QString, QString> tags = {
+        { "UsbPortManager", "port_manager" },
+        { "UsbService", "usb_service" },
+        { "UsbDeviceManager", "device_manager" },
+        { "UsbHostManager", "host_manager" },
+        { "UsbHostRestrictor", "restrictor" },
+        { "UsbUI", "usb_ui" },
+        { "AdbService", "adb_service" },
+        { "AdbSettingsObserver", "adb_service" },
+        { "AdbDebuggingManager", "adb_debugging" },
+        { "adbd", "adbd" },
+    };
+
+    const auto known = tags.find( tag );
+    if ( known != tags.end() )
+        return *known;
+
+    if ( tag.contains( "hardware.usb.gadget", Qt::CaseInsensitive )
+            || tag.contains( "UsbGadget" ) )
+        return "gadget_hal";
+    if ( tag.contains( "hardware.usb", Qt::CaseInsensitive ) )
+        return "hal";
+    // Only prints counters
+    if ( tag == "UsbStatsMonitor" )
+        return QString();
+    if ( tag.startsWith( "Mtp" ) )
+        return "mtp";
+    if ( tag.startsWith( "Usb" ) || tag.startsWith( "USB" ) || tag.startsWith( "usb" ) )
+        return "app";
+
+    static const QRegularExpression usb_message(
+            "sys\\.usb\\.|android_usb|USB_STATE|ACTION_USB|hardware\\.usb\\." );
+    if ( usb_message.match( message ).hasMatch() )
+        return tag == "init" ? "init" : "app";
+
+    return QString();
+}
+
+// Same for a message of the kernel
+QString laneFromKernel( const QString& message )
+{
+    struct Rule { QRegularExpression regexp; const char* lane; };
+
+    const auto rule = []( const char* pattern, const char* lane ) {
+        return Rule{ QRegularExpression( pattern,
+                QRegularExpression::CaseInsensitiveOption ), lane };
+    };
+
+    // The first match is used. An empty lane is for noise: gauges, periodic
+    // status, power management...
+    static const QList<Rule> rules = {
+        rule( "^PM: |active_count\\(|_(suspend|resume)\\b.*(\\+\\+|bypass|--)$"
+              "|max\\w*_fg_|fuelgauge|max17333|\\[MAX\\d+\\]", "" ),
+        rule( "^init: .*(usb|adbd|mtp)", "init" ),
+        rule( "usb_notify|send_otg_notify|usb_d_(suspended|unconfigured|configured)"
+              "|vbus (blocking|enabling)|disable_all_notify", "usb_notify" ),
+        rule( "set_vbus_current|sec_bat\\w*(cable|usb_conn_check|current_event)"
+              "|sec-battery.*cable|(chg|charger|sec_bat).*(cable_type|usb)", "battery" ),
+        rule( "xhci|usb \\d+-\\d|\\bhub \\d|usb-storage|usbhid", "host" ),
+        rule( "android_work|configfs|ss_monitor|usb_configuration_name|GET_DES|SET_CON"
+              "|read (descriptors|strings)|\\bffs|f_(mtp|fs|ncm|rndis|acm)\\b"
+              "|usb_gadget|composite", "configfs" ),
+        rule( "dwc3|\\bUDC\\b|CONNDONE|VBUS_(SESSION|PULLUP)|ssusb", "udc" ),
+        rule( "ccic|usbc|typec|ucsi|manager notify|pdic|\\bmuic\\b.*(attach|detach)"
+              "|function state|usbpd|vbus_power", "port" ),
+    };
+
+    for ( const Rule& r : rules )
+        if ( r.regexp.match( message ).hasMatch() )
+            return r.lane;
+
+    return QString();
+}
+
+QString laneFromUsbLog( const QString& group, const QString& message )
+{
+    if ( group == "CCIC EVENT" )
+        return "port";
+    if ( group == "USB_MODE" )
+        return "configfs";
+    if ( group == "USB STATE" )
+        return ( message.startsWith( "GET_" ) || message.startsWith( "SET_" ) ) ?
+            "configfs" : "udc";
+    if ( group == "USB EVENT" )
+        return "usb_notify";
+    if ( group == "PORT" )
+        return "host";
+
+    return QString();
+}
+
+qint64 toMs( int year, int month, int day, const QString& time )
+{
+    // (more than 3 decimals are possible)
+    return QDateTime( QDate( year, month, day ),
+            QTime::fromString( time.left( 12 ), "HH:mm:ss.zzz" ),
+            Qt::UTC ).toMSecsSinceEpoch();
+}
+
+}
+
+int UsbLogEntry::clockGroup() const
+{
+    return hasWallTime ? 0 : source == LastKmsg ? 2 : 1;
+}
+
+QString UsbLogEntry::displayTime( bool with_date ) const
+{
+    if ( !hasWallTime )
+        return QString( "[%1]" ).arg( kernelTime, 0, 'f', 6 );
+
+    return ( source == Logcat ? "" : QString::fromUtf8( "≈" ) )
+        + QDateTime::fromMSecsSinceEpoch( wallTime, Qt::UTC ).toString(
+                with_date ? "MM-dd HH:mm:ss.zzz" : "HH:mm:ss.zzz" );
+}
+
+//
+// UsbLogParser
+//
+
+UsbLogParser::UsbLogParser( int year, const QString& file )
+    : year_( year ), files_( file )
+{
+}
+
+void UsbLogParser::startFile( const QString& file )
+{
+    files_ << file;
+    section_ = Section::Any;
+    usbLogGroup_.clear();
+    fileWall_ = -1;
+}
+
+UsbLogParser::Section UsbLogParser::sectionFromTitle( const QString& title )
+{
+    if ( title.contains( "was the duration of" ) )
+        return Section::Ignored;
+    if ( title.contains( "/proc/usblog" ) )
+        return Section::UsbLog;
+    if ( title.contains( "/proc/last_kmsg" ) || title.startsWith( "LAST KMSG" ) )
+        return Section::LastKmsg;
+    if ( title.contains( "/proc/ap_klog" ) || title.contains( "(dmesg" ) )
+        return Section::Kernel;
+    // (the radio buffer only contains false positives, LAST LOGCAT is about
+    // the previous boot)
+    if ( title.contains( "(logcat" ) && !title.contains( "-b radio" )
+            && !title.contains( "-b stats" ) && !title.contains( " -L " )
+            && !title.contains( " -S " ) )
+        return Section::Logcat;
+
+    return Section::Ignored;
+}
+
+void UsbLogParser::addLine( qint64 line, const QString& text )
+{
+    if ( text.startsWith( "------ " ) && text.trimmed().endsWith( " ------" ) ) {
+        section_ = sectionFromTitle( text.mid( 7 ) );
+        usbLogGroup_.clear();
+        return;
+    }
+
+    if ( text.startsWith( "== dumpstate: " ) )
+        dumpState_ = true;
+
+    switch ( section_ ) {
+        case Section::Ignored:
+            break;
+        case Section::Any:
+            // Not a dumpState (or not yet)
+            if ( text.startsWith( '[' ) || text.startsWith( '<' ) )
+                addKernel( line, text, UsbLogEntry::Kernel );
+            else
+                addLogcat( line, text );
+            break;
+        case Section::Logcat:
+            addLogcat( line, text );
+            break;
+        case Section::Kernel:
+            addKernel( line, text, UsbLogEntry::Kernel );
+            break;
+        case Section::LastKmsg:
+            addKernel( line, text, UsbLogEntry::LastKmsg );
+            break;
+        case Section::UsbLog:
+            addUsbLog( line, text );
+            break;
+    }
+}
+
+void UsbLogParser::addLogcat( qint64 line, const QString& text )
+{
+    // In sfslog. It has no time, so it is after the last line of this file.
+    if ( text.startsWith( "=====" ) && text.contains( "Booting up" ) ) {
+        clock_.setBoot( fileWall_ );
+        return;
+    }
+
+    // threadtime format, with an optional year and uid
+    static const QRegularExpression regexp(
+            "^(?:(\\d{4})-)?(\\d\\d)-(\\d\\d) (\\d\\d:\\d\\d:\\d\\d\\.\\d{3})\\d*\\s+"
+            "(?:\\S+\\s+)?\\d+\\s+(\\d+)\\s+[VDIWEFS]\\s+(.*?)\\s*: (.*)$" );
+    // sfslog: 26-12-25 (GMT+09:00) 22:47:37.769 8248 D Tag: message
+    static const QRegularExpression saved_regexp(
+            "^(\\d\\d)-(\\d\\d)-(\\d\\d) \\(GMT[^)]*\\) (\\d\\d:\\d\\d:\\d\\d\\.\\d{3})\\s+"
+            "(\\d+)\\s+[VDIWEFS]\\s+(.*?)\\s*: (.*)$" );
+
+    auto match = regexp.match( text );
+    const bool saved = !match.hasMatch();
+    if ( saved )
+        match = saved_regexp.match( text );
+    if ( !match.hasMatch() )
+        return;
+
+    const int year = match.capturedLength( 1 ) ? 
+        match.captured( 1 ).toInt() + ( saved ? 2000 : 0 ) : year_;
+    const qint64 wall = toMs( year, match.captured( 2 ).toInt(),
+            match.captured( 3 ).toInt(), match.captured( 4 ) );
+    lastWall_ = qMax( lastWall_, wall );
+    fileWall_ = wall;
+
+    const QString message = match.captured( 7 );
+    const QString lane = laneFromLogcat( match.captured( 6 ), message );
+    if ( lane.isEmpty() )
+        return;
+
+    // The same message can be in several sections or files
+    const QString key = QString::number( wall ) + " " + match.captured( 5 ) + " "
+        + match.captured( 6 ) + ":" + message;
+    if ( seen_.contains( key ) )
+        return;
+    seen_.insert( key );
+
+    static const QRegularExpression state( "USB UEVENT: .*\\bUSB_STATE=(\\w+)" );
+    const auto state_match = state.match( message );
+    if ( state_match.hasMatch() )
+        clock_.addWallState( wall, state_match.captured( 1 ) );
+
+    entries_ << UsbLogEntry{ files_.size() - 1, line, text, UsbLogEntry::Logcat, lane, 0, true, wall, 0,
+        match.captured( 6 ) + ": " + message };
+}
+
+void UsbLogParser::addKernel( qint64 line, const QString& text,
+        UsbLogEntry::Source source )
+{
+    // The time is followed by the context, whose format depends on the kernel
+    static const QRegularExpression regexp(
+            "^(?:<\\d+>)?\\[\\s*(\\d+\\.\\d{6})\\]\\w?\\s*"
+            "(?:\\[\\s*[TC]\\d+\\]|\\[\\d+:[^\\]]*:\\s*\\d+\\])?\\s*(.*)$" );
+
+    const auto match = regexp.match( text );
+    if ( !match.hasMatch() )
+        return;
+
+    const double time = match.captured( 1 ).toDouble();
+    const QString message = match.captured( 2 );
+
+    if ( source == UsbLogEntry::Kernel ) {
+        static const QRegularExpression utc( "^PM: suspend (?:entry|exit) "
+                "(\\d{4})-(\\d\\d)-(\\d\\d) (\\d\\d:\\d\\d:\\d\\d\\.\\d{3})\\d* UTC" );
+        const auto utc_match = utc.match( message );
+        if ( utc_match.hasMatch() )
+            clock_.addUtc( time, toMs( utc_match.captured( 1 ).toInt(),
+                        utc_match.captured( 2 ).toInt(),
+                        utc_match.captured( 3 ).toInt(),
+                        utc_match.captured( 4 ) ), 10 );
+    }
+
+    const QString lane = laneFromKernel( message );
+    if ( lane.isEmpty() )
+        return;
+
+    // The same message can be in both dmesg and ap_klog
+    const QString key = match.captured( 1 ) + message;
+    if ( seen_.contains( key ) )
+        return;
+    seen_.insert( key );
+
+    if ( source == UsbLogEntry::Kernel ) {
+        static const QRegularExpression state( "sent uevent USB_STATE=(\\w+)" );
+        const auto state_match = state.match( message );
+        if ( state_match.hasMatch() )
+            clock_.addKernelState( time, state_match.captured( 1 ), true );
+    }
+
+    entries_ << UsbLogEntry{ files_.size() - 1, line, text, source, lane, time, false, 0, 0,
+        message };
+}
+
+void UsbLogParser::addUsbLog( qint64 line, const QString& text )
+{
+    static const QRegularExpression group( "^usblog ([^:]+):" );
+    static const QRegularExpression sync( "^time sync: \\[(\\d\\d)-(\\d\\d) "
+            "(\\d\\d:\\d\\d:\\d\\d)\\]\\[\\s*(\\d+\\.\\d+)\\]" );
+    static const QRegularExpression regexp( "^\\[\\s*(\\d+\\.\\d{6})\\]\\s*(.*)$" );
+
+    const auto match = regexp.match( text );
+    if ( !match.hasMatch() ) {
+        const auto group_match = group.match( text );
+        if ( group_match.hasMatch() )
+            usbLogGroup_ = group_match.captured( 1 );
+
+        const auto sync_match = sync.match( text );
+        if ( sync_match.hasMatch() )
+            clock_.addUtc( sync_match.captured( 4 ).toDouble(),
+                    toMs( year_, sync_match.captured( 1 ).toInt(),
+                        sync_match.captured( 2 ).toInt(),
+                        sync_match.captured( 3 ) + ".000" ), 1000 );
+        return;
+    }
+
+    const double time = match.captured( 1 ).toDouble();
+    const QString message = match.captured( 2 );
+    const QString lane = laneFromUsbLog( usbLogGroup_, message );
+    if ( lane.isEmpty() )
+        return;
+
+    if ( message.startsWith( "GET_DES" ) )
+        clock_.addKernelState( time, "CONNECTED", false );
+    else if ( message.startsWith( "SET_CON" ) )
+        clock_.addKernelState( time, "CONFIGURED", false );
+
+    entries_ << UsbLogEntry{ files_.size() - 1, line, text, UsbLogEntry::UsbLog, lane, time, false, 0, 0,
+        message };
+}
+
+UsbTimeline UsbLogParser::finish()
+{
+    clock_.setLastWall( lastWall_ );
+    clock_.build();
+
+    for ( UsbLogEntry& entry : entries_ ) {
+        // (the previous boot has another clock)
+        if ( entry.source == UsbLogEntry::Kernel || entry.source == UsbLogEntry::UsbLog ) {
+            const auto conversion = clock_.convert( entry.kernelTime );
+            entry.hasWallTime = conversion.valid;
+            entry.wallTime = conversion.wall;
+            entry.error = conversion.error;
+        }
+    }
+
+    std::stable_sort( entries_.begin(), entries_.end(),
+            []( const UsbLogEntry& a, const UsbLogEntry& b ) {
+                return a.clockGroup() != b.clockGroup() ?
+                    a.clockGroup() < b.clockGroup() : a.time() < b.time();
+            } );
+
+    UsbTimeline timeline;
+    timeline.files = files_;
+    timeline.entries = entries_;
+    timeline.anchors = clock_.anchors();
+
+    return timeline;
+}
+
+//
+// UsbLogExtractor
+//
+
+UsbLogExtractor::UsbLogExtractor( std::shared_ptr<const LogData> log_data,
+        const QString& file_name )
+    : logData_( log_data ), fileName_( file_name ), interrupted_( false )
+{
+}
+
+UsbLogExtractor::~UsbLogExtractor()
+{
+    interrupt();
+    wait();
+}
+
+void UsbLogExtractor::run()
+{
+    static const int CHUNK = 5000;
+
+    const qint64 nb_lines = logData_->getNbLine();
+    UsbLogParser parser( QDate::currentDate().year(), fileName_ );
+
+    for ( qint64 first = 0; first < nb_lines && !interrupted_; first += CHUNK ) {
+        emit progressed( static_cast<int>( first * 100 / nb_lines ) );
+
+        const QStringList lines = logData_->getLines( first,
+                static_cast<int>( qMin<qint64>( CHUNK, nb_lines - first ) ) );
+        qint64 line = first;
+        for ( QString text : lines ) {
+            // Part of the end of line on Windows
+            if ( text.endsWith( '\r' ) )
+                text.chop( 1 );
+            parser.addLine( line++, text );
+        }
+    }
+
+    if ( !interrupted_ && parser.isDumpState() )
+        addSavedLogs( &parser );
+
+    if ( !interrupted_ )
+        timeline_ = parser.finish();
+}
+
+void UsbLogExtractor::addSavedLogs( UsbLogParser* parser )
+{
+    static const int MAX_SIZE = 200 * 1024 * 1024;
+
+    const QDir directory = QFileInfo( fileName_ ).absoluteDir();
+    for ( const QString& name : directory.entryList( { "sfslog.*" }, QDir::Files, QDir::Name ) ) {
+        const QString path = directory.filePath( name );
+        const bool compressed = name.endsWith( ".gz" );
+        // It could have been decompressed by the user
+        if ( interrupted_ || path == QFileInfo( fileName_ ).absoluteFilePath()
+                || ( compressed && directory.exists( name.left( name.size() - 3 ) ) ) )
+            continue;
+
+        QFile file( path );
+        if ( file.size() > MAX_SIZE || !file.open( QIODevice::ReadOnly ) )
+            continue;
+        QByteArray content = file.readAll();
+        if ( compressed ) {
+            const QByteArray data = content;
+            if ( !gunzip( data, MAX_SIZE, &content ) ) {
+                LOG(logWARNING) << "Cannot decompress " << path.toStdString();
+                continue;
+            }
+        }
+
+        parser->startFile( path );
+        qint64 line = 0;
+        for ( int start = 0; start < content.size() && !interrupted_; ) {
+            int end = content.indexOf( '\n', start );
+            if ( end < 0 )
+                end = content.size();
+            QString text = QString::fromUtf8( content.constData() + start, end - start );
+            if ( text.endsWith( '\r' ) )
+                text.chop( 1 );
+            parser->addLine( line++, text );
+            start = end + 1;
+        }
+    }
+}

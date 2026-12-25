@@ -94,6 +94,7 @@ enum class Encoding {
     ENCODING_GB18030,
     ENCODING_SHIFT_JIS,
     ENCODING_KOI8R,
+    ENCODING_CP949,
     ENCODING_MAX,
 };
 
@@ -128,7 +129,7 @@ LineNumber lookupLineNumber( Iterator begin, Iterator end, LineNumber lineNum )
     return lineIndex;
 }
 
-#ifndef HAVE_MAKE_UNIQUE
+#if !defined(HAVE_MAKE_UNIQUE) && __cplusplus < 201402L
 #include <memory>
 
 namespace std {

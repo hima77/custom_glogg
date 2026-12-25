@@ -1,0 +1,53 @@
+#include "gmock/gmock.h"
+
+#include "aicli.h"
+
+using namespace testing;
+using namespace AiCli;
+
+TEST( AiCliArguments, ClaudeHasNoToolUnlessReadingTheFile ) {
+    for ( Context context : { Context::None, Context::Selection } ) {
+        const QStringList args = runArguments(
+                Provider::ClaudeCode, "opus", context, "/logs/a.log" );
+        ASSERT_THAT( args[ args.indexOf( "--tools" ) + 1 ], Eq( QString( "" ) ) );
+        ASSERT_FALSE( args.contains( "--add-dir" ) );
+        ASSERT_THAT( args[ args.indexOf( "--model" ) + 1 ], Eq( QString( "opus" ) ) );
+    }
+}
+
+TEST( AiCliArguments, ClaudeCanOnlyReadTheFile ) {
+    const QStringList args = runArguments(
+            Provider::ClaudeCode, "", Context::File, "/logs/a.log" );
+    ASSERT_THAT( args[ args.indexOf( "--tools" ) + 1 ], Eq( QString( "Read,Grep,Glob" ) ) );
+    ASSERT_THAT( args[ args.indexOf( "--add-dir" ) + 1 ], Eq( QString( "/logs" ) ) );
+    ASSERT_FALSE( args.contains( "--model" ) );
+}
+
+TEST( AiCliArguments, CodexIsReadOnly ) {
+    const QStringList args = runArguments(
+            Provider::Codex, "gpt", Context::File, "/logs/a.log" );
+    ASSERT_THAT( args[ args.indexOf( "--sandbox" ) + 1 ], Eq( QString( "read-only" ) ) );
+    ASSERT_THAT( args.last(), Eq( QString( "-" ) ) );
+}
+
+TEST( AiCliPrompt, SelectionIsOnlySentWhenAsked ) {
+    ASSERT_THAT( buildPrompt( "why?", Context::None, "/logs/a.log", "secret" ),
+            Eq( QString( "why?" ) ) );
+    ASSERT_TRUE( buildPrompt( "why?", Context::Selection, "/logs/a.log", "secret" )
+            .contains( "<log>\nsecret\n</log>" ) );
+}
+
+TEST( AiCliPrompt, LongSelectionIsTruncated ) {
+    const QString prompt = buildPrompt( "why?", Context::Selection, "a.log",
+            QString( MAX_SELECTION_LENGTH + 10, '@' ) );
+    ASSERT_THAT( prompt.count( '@' ), Eq( MAX_SELECTION_LENGTH ) );
+    ASSERT_TRUE( prompt.contains( "truncated" ) );
+}
+
+TEST( AiCliModels, HiddenAndInvalidCodexModelsAreIgnored ) {
+    ASSERT_THAT( parseCodexModels( R"({"models":[
+        {"slug":"a","visibility":"list"},
+        {"slug":"b","visibility":"hide"},
+        {"visibility":"list"}]})" ), Eq( QStringList{ "a" } ) );
+    ASSERT_TRUE( parseCodexModels( "not json" ).isEmpty() );
+}

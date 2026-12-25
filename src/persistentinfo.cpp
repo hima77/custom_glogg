@@ -49,18 +49,18 @@ void PersistentInfo::migrateAndInit()
 
     // This store the config file in %appdata%
     settings_ = new QSettings( QSettings::IniFormat,
-            QSettings::UserScope, "glogg", "glogg" );
+            QSettings::UserScope, "custom_glogg", "custom_glogg" );
 
     if ( settings_->childKeys().count() == 0 ) {
         LOG(logWARNING) << "INI file empty, trying to import from registry";
-        QSettings registry( "glogg", "glogg" );
+        QSettings registry( "custom_glogg", "custom_glogg" );
         foreach ( QString key, registry.allKeys() ) {
             settings_->setValue( key, registry.value( key ) );
         }
     }
 #else
     // We use default Qt storage on proper OSes
-    settings_ = new QSettings( "glogg", "glogg" );
+    settings_ = new QSettings( "custom_glogg", "custom_glogg" );
 #endif
     initialised_ = true;
 }

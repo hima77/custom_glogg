@@ -46,6 +46,9 @@ Configuration::Configuration()
     lineNumbersVisibleInMain_     = false;
     lineNumbersVisibleInFiltered_ = true;
 
+    aiPanelVisible_               = true;
+    aiProvider_                   = 0;
+
     QFontInfo fi(mainFont_);
     LOG(logDEBUG) << "Default font is " << fi.family().toStdString();
 
@@ -105,6 +108,12 @@ void Configuration::retrieveFromStorage( QSettings& settings )
         lineNumbersVisibleInFiltered_ =
             settings.value( "view.lineNumbersVisibleInFiltered" ).toBool();
 
+    // AI panel
+    aiPanelVisible_ = settings.value( "ai.panelVisible", aiPanelVisible_ ).toBool();
+    aiProvider_     = settings.value( "ai.provider", aiProvider_ ).toInt();
+    aiModels_[0]    = settings.value( "ai.model.claude" ).toString();
+    aiModels_[1]    = settings.value( "ai.model.codex" ).toString();
+
     // Some sanity check (mainly for people upgrading)
     if ( quickfindIncremental_ )
         quickfindRegexpType_ = FixedString;
@@ -134,6 +143,10 @@ void Configuration::saveToStorage( QSettings& settings ) const
     settings.setValue( "view.overviewVisible", overviewVisible_ );
     settings.setValue( "view.lineNumbersVisibleInMain", lineNumbersVisibleInMain_ );
     settings.setValue( "view.lineNumbersVisibleInFiltered", lineNumbersVisibleInFiltered_ );
+    settings.setValue( "ai.panelVisible", aiPanelVisible_ );
+    settings.setValue( "ai.provider", aiProvider_ );
+    settings.setValue( "ai.model.claude", aiModels_.value( 0 ) );
+    settings.setValue( "ai.model.codex", aiModels_.value( 1 ) );
     settings.setValue( "defaultView.searchAutoRefresh", searchAutoRefresh_ );
     settings.setValue( "defaultView.searchIgnoreCase", searchIgnoreCase_ );
 }

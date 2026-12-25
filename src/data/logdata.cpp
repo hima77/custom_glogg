@@ -136,6 +136,11 @@ QDateTime LogData::getLastModifiedDate() const
     return lastModifiedDate_;
 }
 
+QString LogData::getFileName() const
+{
+    return attached_file_ ? attached_file_->fileName() : QString();
+}
+
 // Return an initialised LogFilteredData. The search is not started.
 LogFilteredData* LogData::getNewFilteredData() const
 {
@@ -327,6 +332,7 @@ void LogData::doSetDisplayEncoding( Encoding encoding )
     static const char* gb18030_encoding  = "GB18030";
     static const char* shiftJIS_encoding  = "Shift-JIS";
     static const char* koi8r_encoding  = "KOI8-R";
+    static const char* cp949_encoding  = "CP949";
 
     const char* qt_encoding = latin1_encoding;
 
@@ -365,6 +371,9 @@ void LogData::doSetDisplayEncoding( Encoding encoding )
             break;
         case Encoding::ENCODING_KOI8R:
             qt_encoding = koi8r_encoding;
+            break;
+        case Encoding::ENCODING_CP949:
+            qt_encoding = cp949_encoding;
             break;
         case Encoding::ENCODING_ISO_8859_1:
             qt_encoding = latin1_encoding;
