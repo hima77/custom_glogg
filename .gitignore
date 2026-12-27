@@ -38,6 +38,6 @@ tests/build/
 /.moc
 /.qmake.stash
 
-# build.sh outputs
+# build.sh outputs (the executables in dist/ are committed)
 /build/
-/dist/
+!/dist/win/*.exe
