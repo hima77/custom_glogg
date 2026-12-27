@@ -93,7 +93,7 @@ QString formatEntries( const UsbTimeline& timeline, int first, int last,
         is_lane( "battery" ),
         // (older than the others, when there are some)
         [&]( const UsbLogEntry& entry ) { return entry.clockGroup() == 1 && latest > 0; },
-        is_lane( "app" ), is_lane( "usb_notify" ),
+        is_lane( "kernel" ), is_lane( "app" ), is_lane( "usb_notify" ),
     };
     const int nb_lines = lines.size();
     for ( const Filter& filter : filters ) {

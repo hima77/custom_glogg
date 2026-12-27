@@ -45,9 +45,16 @@ class FilteredView : public AbstractLogView
     virtual qint64 displayLineNumber( int lineNumber ) const;
     virtual qint64 maxDisplayLineNumber() const;
 
+    // Only if it is not already in all the lines
+    virtual bool hasTimes() const;
+    virtual LineTime lineTime( int lineNumber ) const;
+
     virtual void keyPressEvent( QKeyEvent* keyEvent );
 
   private:
+    // Display the time between the selected lines
+    void showTimeDiff();
+
     LogFilteredData* logFilteredData_;
 };
 

@@ -86,6 +86,16 @@ class Configuration : public Persistable {
     void setFilteredLineNumbersVisible( bool lineNumbersVisible )
     { lineNumbersVisibleInFiltered_ = lineNumbersVisible; }
 
+    // Time of the kernel lines in the filtered view
+    bool filteredTimesVisible() const
+    { return timesVisibleInFiltered_; }
+    void setFilteredTimesVisible( bool visible )
+    { timesVisibleInFiltered_ = visible; }
+    bool isFilteredSortedByTime() const
+    { return filteredSortedByTime_; }
+    void setFilteredSortedByTime( bool sorted )
+    { filteredSortedByTime_ = sorted; }
+
     // AI panel
     bool isAiPanelVisible() const
     { return aiPanelVisible_; }
@@ -101,6 +111,19 @@ class Configuration : public Persistable {
     { return aiModels_.value( provider ); }
     void setAiModel( int provider, const QString& model )
     { aiModels_[provider] = model; }
+
+    // Keywords
+    // Last file used
+    QString keywordFile() const
+    { return keywordFile_; }
+    void setKeywordFile( const QString& file_name )
+    { keywordFile_ = file_name; }
+
+    // State of the docks of the main window
+    QByteArray mainWindowState() const
+    { return mainWindowState_; }
+    void setMainWindowState( const QByteArray& state )
+    { mainWindowState_ = state; }
 
     // Default settings for new views
     bool isSearchAutoRefreshDefault() const
@@ -130,11 +153,16 @@ class Configuration : public Persistable {
     bool overviewVisible_;
     bool lineNumbersVisibleInMain_;
     bool lineNumbersVisibleInFiltered_;
+    bool timesVisibleInFiltered_;
+    bool filteredSortedByTime_;
 
     // AI panel
     bool aiPanelVisible_;
     int aiProvider_;
     QMap<int, QString> aiModels_;
+
+    QString keywordFile_;
+    QByteArray mainWindowState_;
 
     // Default settings for new views
     bool searchAutoRefresh_;

@@ -44,6 +44,26 @@ TEST( AiCliPrompt, LongSelectionIsTruncated ) {
     ASSERT_TRUE( prompt.contains( "truncated" ) );
 }
 
+TEST( AiCliArguments, OnlyTheFileWithTheResultsCanBeRead ) {
+    QStringList args = runArguments(
+            Provider::ClaudeCode, "", Context::Results, "/logs/a.log" );
+    ASSERT_THAT( args[ args.indexOf( "--tools" ) + 1 ], Eq( QString( "" ) ) );
+    ASSERT_FALSE( args.contains( "--add-dir" ) );
+    args = runArguments( Provider::ClaudeCode, "", Context::ResultsFile, "/tmp/x/r.txt" );
+    ASSERT_THAT( args[ args.indexOf( "--tools" ) + 1 ], Eq( QString( "Read,Grep,Glob" ) ) );
+    ASSERT_THAT( args[ args.indexOf( "--add-dir" ) + 1 ], Eq( QString( "/tmp/x" ) ) );
+}
+
+TEST( AiCliPrompt, SearchResults ) {
+    QString prompt = buildPrompt( "why?", Context::Results, "/logs/a.log", "12: text" );
+    ASSERT_TRUE( prompt.startsWith( "why?" ) );
+    ASSERT_TRUE( prompt.contains( "<log>\n12: text\n</log>" ) );
+    ASSERT_TRUE( prompt.contains( QChar( 0x2248 ) ) );
+    prompt = buildPrompt( "why?", Context::ResultsFile, "/tmp/x/r.txt", "12: text" );
+    ASSERT_TRUE( prompt.contains( "\"/tmp/x/r.txt\"" ) );
+    ASSERT_FALSE( prompt.contains( "12: text" ) );
+}
+
 TEST( AiCliModels, HiddenAndInvalidCodexModelsAreIgnored ) {
     ASSERT_THAT( parseCodexModels( R"({"models":[
         {"slug":"a","visibility":"list"},

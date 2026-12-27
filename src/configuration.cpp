@@ -45,6 +45,8 @@ Configuration::Configuration()
     overviewVisible_              = true;
     lineNumbersVisibleInMain_     = false;
     lineNumbersVisibleInFiltered_ = true;
+    timesVisibleInFiltered_       = true;
+    filteredSortedByTime_         = true;
 
     aiPanelVisible_               = true;
     aiProvider_                   = 0;
@@ -108,11 +110,19 @@ void Configuration::retrieveFromStorage( QSettings& settings )
         lineNumbersVisibleInFiltered_ =
             settings.value( "view.lineNumbersVisibleInFiltered" ).toBool();
 
+    timesVisibleInFiltered_ =
+        settings.value( "view.timesVisibleInFiltered", timesVisibleInFiltered_ ).toBool();
+    filteredSortedByTime_ =
+        settings.value( "view.filteredSortedByTime", filteredSortedByTime_ ).toBool();
+
     // AI panel
     aiPanelVisible_ = settings.value( "ai.panelVisible", aiPanelVisible_ ).toBool();
     aiProvider_     = settings.value( "ai.provider", aiProvider_ ).toInt();
     aiModels_[0]    = settings.value( "ai.model.claude" ).toString();
     aiModels_[1]    = settings.value( "ai.model.codex" ).toString();
+
+    keywordFile_     = settings.value( "keywords.file" ).toString();
+    mainWindowState_ = settings.value( "mainWindow.state" ).toByteArray();
 
     // Some sanity check (mainly for people upgrading)
     if ( quickfindIncremental_ )
@@ -143,10 +153,14 @@ void Configuration::saveToStorage( QSettings& settings ) const
     settings.setValue( "view.overviewVisible", overviewVisible_ );
     settings.setValue( "view.lineNumbersVisibleInMain", lineNumbersVisibleInMain_ );
     settings.setValue( "view.lineNumbersVisibleInFiltered", lineNumbersVisibleInFiltered_ );
+    settings.setValue( "view.timesVisibleInFiltered", timesVisibleInFiltered_ );
+    settings.setValue( "view.filteredSortedByTime", filteredSortedByTime_ );
     settings.setValue( "ai.panelVisible", aiPanelVisible_ );
     settings.setValue( "ai.provider", aiProvider_ );
     settings.setValue( "ai.model.claude", aiModels_.value( 0 ) );
     settings.setValue( "ai.model.codex", aiModels_.value( 1 ) );
+    settings.setValue( "keywords.file", keywordFile_ );
+    settings.setValue( "mainWindow.state", mainWindowState_ );
     settings.setValue( "defaultView.searchAutoRefresh", searchAutoRefresh_ );
     settings.setValue( "defaultView.searchIgnoreCase", searchIgnoreCase_ );
 }

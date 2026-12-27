@@ -94,6 +94,13 @@ set(glogg_SOURCES
     ../src/analysisreport.cpp
     ../src/analysisview.cpp
     ../src/gzip.cpp
+    ../src/keywordhighlighter.cpp
+    ../src/keywordlist.cpp
+    ../src/keywordpanel.cpp
+    ../src/timediff.cpp
+    ../src/timediffdialog.cpp
+    ../src/lineclock.cpp
+    ../src/linetimes.cpp
     ../src/logclock.cpp
     ../src/repetition.cpp
     ../src/scenariolist.cpp
@@ -145,6 +152,8 @@ set(glogg_UTESTS
     encodingspeculatorTest.cpp
     aicliTest.cpp
     usbanalysisTest.cpp
+    keywordlistTest.cpp
+    timediffTest.cpp
 )
 
 # Integration tests

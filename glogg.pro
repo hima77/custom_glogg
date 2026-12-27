@@ -34,6 +34,13 @@ SOURCES += \
     src/analysisreport.cpp \
     src/analysisview.cpp \
     src/gzip.cpp \
+    src/keywordhighlighter.cpp \
+    src/keywordlist.cpp \
+    src/keywordpanel.cpp \
+    src/timediff.cpp \
+    src/timediffdialog.cpp \
+    src/lineclock.cpp \
+    src/linetimes.cpp \
     src/logclock.cpp \
     src/repetition.cpp \
     src/scenariolist.cpp \
@@ -87,6 +94,13 @@ HEADERS += \
     src/analysisreport.h \
     src/analysisview.h \
     src/gzip.h \
+    src/keywordhighlighter.h \
+    src/keywordlist.h \
+    src/keywordpanel.h \
+    src/timediff.h \
+    src/timediffdialog.h \
+    src/lineclock.h \
+    src/linetimes.h \
     src/logclock.h \
     src/repetition.h \
     src/scenariolist.h \

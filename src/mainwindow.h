@@ -41,6 +41,8 @@ class Session;
 class RecentFiles;
 class MenuActionToolTipBehavior;
 class ExternalCommunicator;
+class KeywordPanel;
+class QDockWidget;
 
 // Main window of the application, creates menus, toolbar and
 // the CrawlerWidget
@@ -86,11 +88,18 @@ class MainWindow : public QMainWindow
     void aboutQt();
     void encodingChanged( QAction* action );
 
+    // Search the keywords in the current tab
+    void searchKeywords( const QString& pattern,
+            const QList<SearchedKeyword>& keywords );
+    // Change the color of a keyword in all the tabs
+    void changeKeywordColor( const QString& pattern, const QColor& color );
+
     // Change the view settings
     void toggleOverviewVisibility( bool isVisible );
     void toggleAiPanelVisibility( bool isVisible );
     void toggleMainLineNumbersVisibility( bool isVisible );
     void toggleFilteredLineNumbersVisibility( bool isVisible );
+    void toggleFilteredTimesVisibility( bool isVisible );
 
     // Change the follow mode checkbox and send the followSet signal down
     void changeFollowMode( bool follow );
@@ -143,6 +152,7 @@ class MainWindow : public QMainWindow
     void createMenus();
     void createContextMenu();
     void createToolBars();
+    void createKeywordPanel();
     void createStatusBar();
     void createRecentFileToolTipTimer();
     void readSettings();
@@ -183,6 +193,8 @@ class MainWindow : public QMainWindow
     InfoLine *infoLine;
     QLabel* lineNbField;
     QToolBar *toolBar;
+    QDockWidget *keywordDock_;
+    KeywordPanel *keywordPanel_;
 
     QAction *openAction;
     QAction *closeAction;
@@ -195,6 +207,7 @@ class MainWindow : public QMainWindow
     QAction *aiPanelVisibleAction;
     QAction *lineNumbersVisibleInMainAction;
     QAction *lineNumbersVisibleInFilteredAction;
+    QAction *timesVisibleInFilteredAction;
     QAction *followAction;
     QAction *reloadAction;
     QAction *stopAction;

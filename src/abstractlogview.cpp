@@ -24,6 +24,7 @@
 // functions when view specific behaviour is desired, using the template
 // pattern.
 
+#include <algorithm>
 #include <iostream>
 #include <cassert>
 
@@ -330,6 +331,18 @@ void AbstractLogView::mousePressEvent( QMouseEvent* mouseEvent )
             emit updateLineNumber( line );
             update();
         }
+        else if ( ( mouseEvent->modifiers() & Qt::ControlModifier )
+                && mouseEvent->x() >= bulletZoneWidthPx_ )
+        {
+            // Select or unselect separate lines
+            if ( line < logData->getNbLine() ) {
+                selection_.toggleLine( line );
+                emit updateLineNumber( line );
+                if ( selection_.isLineSelected( line ) )
+                    emit newSelection( line );
+                update();
+            }
+        }
         else
         {
             if ( mouseEvent->x() < bulletZoneWidthPx_ ) {
@@ -465,6 +478,12 @@ void AbstractLogView::mouseReleaseEvent( QMouseEvent* mouseEvent )
 
 void AbstractLogView::mouseDoubleClickEvent( QMouseEvent* mouseEvent )
 {
+    // Two quick clicks to select and unselect a line
+    if ( mouseEvent->modifiers() & Qt::ControlModifier ) {
+        mousePressEvent( mouseEvent );
+        return;
+    }
+
     if ( mouseEvent->button() == Qt::LeftButton )
     {
         // Invalidate our cache
@@ -1016,6 +1035,13 @@ void AbstractLogView::copy()
 // Public functions
 //
 
+void AbstractLogView::setKeywordHighlighter( const KeywordHighlighter& highlighter )
+{
+    keywordHighlighter_ = highlighter;
+    textAreaCache_.invalid_ = true;
+    update();
+}
+
 void AbstractLogView::updateData()
 {
     LOG(logDEBUG) << "AbstractLogView::updateData";
@@ -1093,6 +1119,16 @@ int AbstractLogView::getTopLine() const
     return firstLine;
 }
 
+std::vector<qint64> AbstractLogView::getSelectedFileLines() const
+{
+    std::vector<qint64> lines;
+    for ( int line : selection_.getLines() )
+        lines.push_back( displayLineNumber( line ) - 1 );
+    // (the filtered view can be sorted by time)
+    std::sort( lines.begin(), lines.end() );
+    return lines;
+}
+
 QString AbstractLogView::getSelection() const
 {
     return selection_.getSelectedText( logData );
@@ -1130,6 +1166,12 @@ void AbstractLogView::jumpToLine( int line )
 void AbstractLogView::setLineNumbersVisible( bool lineNumbersVisible )
 {
     lineNumbersVisible_ = lineNumbersVisible;
+}
+
+void AbstractLogView::setTimesVisible( bool visible )
+{
+    timesVisible_ = visible;
+    textAreaCache_.invalid_ = true;
 }
 
 void AbstractLogView::forceRefresh()
@@ -1511,6 +1553,16 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
         // contentStartPosX += SEPARATOR_WIDTH;
     }
 
+    // Then the area for the times
+    const bool times_visible = timesVisible_ && hasTimes();
+    const int timeAreaStartX = contentStartPosX;
+    if ( times_visible ) {
+        // (≈ is wider than the other characters in some fonts)
+        const int width = 20 * charWidth_ + 2 * LINE_NUMBER_PADDING;
+        painter.fillRect( timeAreaStartX, 0, width, paintDeviceHeight, QColor( 0xdc, 0xdc, 0xdc ) );
+        contentStartPosX += width;
+    }
+
     painter.drawLine( BULLET_AREA_WIDTH, 0,
                       BULLET_AREA_WIDTH, paintDeviceHeight - 1 );
 
@@ -1555,7 +1607,12 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
         bool isMatch =
             quickFindPattern_->matchLine( line, qfMatchList );
 
-        if ( isSelection || isMatch ) {
+        // Has it got keywords to be coloured
+        const KeywordHighlighter::Match keywords = keywordHighlighter_.isActive() ?
+            keywordHighlighter_.match( logData->getLineString( line_index ) )
+            : KeywordHighlighter::Match();
+
+        if ( isSelection || isMatch || !keywords.columns.isEmpty() ) {
             // We use the LineDrawer and its chunks because the
             // line has to be somehow highlighted
             LineDrawer lineDrawer( backColor );
@@ -1612,7 +1669,23 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
                              back = palette.color( QPalette::Highlight );
                         break;
                 }
-                lineDrawer.addChunk ( chunk, fore, back );
+
+                if ( chunk.type() != LineChunk::Normal || keywords.columns.isEmpty() ) {
+                    lineDrawer.addChunk ( chunk, fore, back );
+                    continue;
+                }
+                // Cut the chunk each time the keyword changes
+                for ( int start = chunk.start(); start <= chunk.end(); ) {
+                    const QColor color = keywords.columns.value( firstCol + start );
+                    int end = start;
+                    while ( end < chunk.end()
+                            && keywords.columns.value( firstCol + end + 1 ) == color )
+                        ++end;
+                    lineDrawer.addChunk( start, end,
+                            color.isValid() ? KeywordHighlighter::textColor( color ) : fore,
+                            color.isValid() ? color : back );
+                    start = end + 1;
+                }
             }
 
             lineDrawer.draw( painter, xPos, yPos,
@@ -1656,7 +1729,10 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
             // For pretty circles
             painter.setRenderHint( QPainter::Antialiasing );
 
-            if ( lineType( line_index ) == Match )
+            if ( keywords.color.isValid() )
+                // (the keyword itself might be outside of the view)
+                painter.setBrush( keywords.color );
+            else if ( lineType( line_index ) == Match )
                 painter.setBrush( matchBulletBrush );
             else
                 painter.setBrush( normalBulletBrush );
@@ -1674,6 +1750,17 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
             painter.setPen( palette.color( QPalette::Text ) );
             painter.drawText( lineNumberAreaStartX + LINE_NUMBER_PADDING,
                     yPos + fontAscent, lineNumberStr );
+        }
+
+        // And its time
+        if ( times_visible ) {
+            const LineTime time = lineTime( line_index );
+            painter.setPen( Qt::black );
+            if ( time.valid && time.converted )
+                painter.drawText( timeAreaStartX + LINE_NUMBER_PADDING,
+                        yPos + fontAscent, QString( QChar( 0x2248 ) ) );
+            painter.drawText( timeAreaStartX + LINE_NUMBER_PADDING + 2 * charWidth_,
+                    yPos + fontAscent, time.toString() );
         }
     } // For each line
 

@@ -38,6 +38,7 @@
 #include "crawlerwidget.h"
 
 #include "aipanel.h"
+#include "linetimes.h"
 
 #include "quickfindpattern.h"
 #include "overview.h"
@@ -198,6 +199,7 @@ void CrawlerWidget::stopLoading()
 void CrawlerWidget::reload()
 {
     searchState_.resetState();
+    resetLineTimes();
     logFilteredData_->clearSearch();
     logFilteredData_->clearMarks();
     filteredView->updateData();
@@ -280,6 +282,26 @@ CrawlerWidget::doGetViewContext() const
 // Slots
 //
 
+void CrawlerWidget::searchKeywords( const QString& pattern,
+        const QList<SearchedKeyword>& keywords )
+{
+    searchedKeywords_ = keywords;
+    searchedRegexp_ = pattern;
+    searchLineEdit->setEditText( pattern );
+    startNewSearch();
+}
+
+void CrawlerWidget::changeKeywordColor( const QString& pattern, const QColor& color )
+{
+    // (they can be searched again later)
+    for ( SearchedKeyword& keyword : searchedKeywords_ )
+        if ( keyword.pattern == pattern )
+            keyword.color = color;
+
+    if ( keywordHighlighter_.setColor( pattern, color ) )
+        filteredView->setKeywordHighlighter( keywordHighlighter_ );
+}
+
 void CrawlerWidget::startNewSearch()
 {
     // Record the search line in the recent list
@@ -347,12 +369,135 @@ void CrawlerWidget::updateFilteredView( int nbMatches, int progress, qint64 init
     // Try to restore the filtered window selection close to where it was
     // only for full searches to avoid disconnecting follow mode!
     if ( ( progress == 100 ) && ( initial_position == 0 ) && ( !isFollowEnabled() ) ) {
-        const int currenLineIndex = logFilteredData_->getLineIndexNumber(currentLineNumber_);
-        LOG(logDEBUG) << "updateFilteredView: restoring selection: "
-                      << " absolute line number (0based) " << currentLineNumber_
-                      << " index " << currenLineIndex;
-        filteredView->selectAndDisplayLine(currenLineIndex);
+        restoreFilteredSelection();
     }
+
+    if ( progress == 100 )
+        findLineTimes();
+}
+
+void CrawlerWidget::restoreFilteredSelection()
+{
+    const int index = logFilteredData_->getLineIndexNumber( currentLineNumber_ );
+    LOG(logDEBUG) << "restoring selection: "
+                  << " absolute line number (0based) " << currentLineNumber_
+                  << " index " << index;
+    filteredView->selectAndDisplayLine( index );
+}
+
+void CrawlerWidget::findLineTimes()
+{
+    if ( lineTimesThread_->isRunning() ) {
+        lineTimesPending_ = true;
+        return;
+    }
+    lineTimesPending_ = false;
+    if ( lineTimesReset_ ) {
+        lineTimesThread_->reset();
+        lineTimesReset_ = false;
+    }
+
+    const auto log = sharedLogData_.lock();
+    auto lines = logFilteredData_->getAllLines();
+    if ( !log || lines.empty() )
+        return;
+    lineTimesThread_->find( log, logData_->getFileName(), std::move( lines ) );
+}
+
+void CrawlerWidget::lineTimesFound()
+{
+    // (already started again, this will be called later)
+    if ( lineTimesThread_->isRunning() )
+        return;
+
+    const auto times = lineTimesThread_->times();
+    if ( times && !lineTimesReset_ ) {
+        logFilteredData_->setLineTimes( times );
+        filteredView->updateData();
+        // The selected line has moved
+        if ( lineTimesNewSearch_ && sortByTimeCheck->isChecked() && !isFollowEnabled() )
+            restoreFilteredSelection();
+        lineTimesNewSearch_ = false;
+    }
+
+    if ( lineTimesPending_ )
+        findLineTimes();
+}
+
+void CrawlerWidget::resetLineTimes()
+{
+    lineTimesThread_->interrupt();
+    lineTimesPending_ = false;
+    lineTimesReset_ = true;
+    logFilteredData_->setLineTimes( nullptr );
+}
+
+template <typename T>
+void CrawlerWidget::describeResults( T* results, qint64 max_lines ) const
+{
+    const qint64 nb_lines = logFilteredData_->getNbLine();
+    if ( stopButton->isEnabled() )
+        results->error = tr( "The search is not finished yet" );
+    else if ( nb_lines == 0 )
+        results->error = tr( "There is no search result" );
+
+    const QString pattern = logFilteredData_->searchPattern();
+    results->description = ( max_lines < nb_lines ?
+            tr( "first %1 of %2 lines" ).arg( max_lines ).arg( nb_lines ) :
+            tr( "%1 lines" ).arg( nb_lines ) )
+        + ( pattern.isEmpty() ? QString() : ": " + pattern );
+}
+
+AiPanel::Lines CrawlerWidget::resultLinesForAi() const
+{
+    AiPanel::Lines results;
+    const qint64 nb_lines = logFilteredData_->getNbLine();
+    describeResults( &results, nb_lines );
+    if ( results.error.isEmpty() ) {
+        results.lines.reserve( nb_lines );
+        for ( qint64 i = 0; i < nb_lines; ++i )
+            results.lines.push_back( logFilteredData_->lineInFileOrder( i ) );
+    }
+    return results;
+}
+
+AiPanel::Results CrawlerWidget::resultsForAi() const
+{
+    // (reading more takes too long, and is useless for the AI)
+    static const qint64 MAX_LINES = 100000;
+
+    AiPanel::Results results;
+    describeResults( &results, MAX_LINES );
+    if ( results.error.isEmpty()
+            && !logFilteredData_->hasLineTimes() && lineTimesThread_->isRunning() )
+        results.error = tr( "The times of the results are not known yet, try again in a few seconds" );
+    if ( !results.error.isEmpty() )
+        return results;
+
+    const qint64 nb_sent = qMin( logFilteredData_->getNbLine(), MAX_LINES );
+
+    // Same order as in the window
+    results.text = "Search results (" + results.description + ")\n";
+    for ( qint64 i = 0; i < nb_sent; ++i ) {
+        const LineTime time = logFilteredData_->getLineTime( i );
+        QString line = logFilteredData_->getLineString( i );
+        if ( line.endsWith( '\r' ) )
+            line.chop( 1 );
+        results.text += QString::number( logFilteredData_->getMatchingLineNumber( i ) + 1 ) + ": "
+            + ( time.valid && time.converted ?
+                    QString( QChar( 0x2248 ) ) + time.toString() + " " : QString() )
+            + line + "\n";
+    }
+    return results;
+}
+
+void CrawlerWidget::sortByTimeChanged( bool sorted )
+{
+    Persistent<Configuration>( "settings" )->setFilteredSortedByTime( sorted );
+    logFilteredData_->setSortedByTime( sorted );
+    filteredView->updateData();
+    if ( logFilteredData_->getNbLine() > 0 )
+        restoreFilteredSelection();
 }
 
 void CrawlerWidget::jumpToMatchingLine(int filteredLineNb)
@@ -378,6 +523,7 @@ void CrawlerWidget::markLineFromMain( qint64 line )
         // Recompute the content of both window.
         filteredView->updateData();
         logMainView->updateData();
+        findLineTimes();
 
         // Update the match overview
         overview_.updateData( logData_->getNbLine() );
@@ -400,6 +546,7 @@ void CrawlerWidget::markLineFromFiltered( qint64 line )
         // Recompute the content of both window.
         filteredView->updateData();
         logMainView->updateData();
+        findLineTimes();
 
         // Update the match overview
         overview_.updateData( logData_->getNbLine() );
@@ -429,6 +576,9 @@ void CrawlerWidget::applyConfiguration()
 
     logMainView->setLineNumbersVisible( config->mainLineNumbersVisible() );
     filteredView->setLineNumbersVisible( config->filteredLineNumbersVisible() );
+    filteredView->setTimesVisible( config->filteredTimesVisible() );
+    // (it could have been changed in another tab)
+    sortByTimeCheck->setChecked( config->isFilteredSortedByTime() );
 
     aiPanel_->setVisible( config->isAiPanelVisible() );
     aiPanel_->applyConfiguration();
@@ -511,6 +661,7 @@ void CrawlerWidget::fileChangedHandler( LogData::MonitoredFileStatus status )
 {
     // Handle the case where the file has been truncated
     if ( status == LogData::Truncated ) {
+        resetLineTimes();
         // Clear all marks (TODO offer the option to keep them)
         logFilteredData_->clearMarks();
         if ( ! searchInfoLine->text().isEmpty() ) {
@@ -704,6 +855,10 @@ void CrawlerWidget::setup()
 
     ignoreCaseCheck = new QCheckBox( "Ignore &case" );
     searchRefreshCheck = new QCheckBox( "Auto-&refresh" );
+    sortByTimeCheck = new QCheckBox( tr( "Sort b&y time" ) );
+    sortByTimeCheck->setObjectName( "sortByTime" );
+    sortByTimeCheck->setToolTip( tr( "Sort the results by time, including the kernel lines. "
+                "The lines without a known time are at the end." ) );
 
     // Construct the Search line
     searchLabel = new QLabel(tr("&Text: "));
@@ -739,6 +894,7 @@ void CrawlerWidget::setup()
     searchInfoLineLayout->addWidget( searchInfoLine );
     searchInfoLineLayout->addWidget( ignoreCaseCheck );
     searchInfoLineLayout->addWidget( searchRefreshCheck );
+    searchInfoLineLayout->addWidget( sortByTimeCheck );
 
     // Construct the bottom window
     QVBoxLayout* bottomMainLayout = new QVBoxLayout;
@@ -763,7 +919,18 @@ void CrawlerWidget::setup()
     aiPanel_ = new AiPanel(
             [this]() { return lastFocusedView_->getSelection(); },
             [this]() { return logData_->getFileName(); },
-            [this]() { return sharedLogData_.lock(); } );
+            [this]() { return sharedLogData_.lock(); },
+            [this]() { return resultsForAi(); },
+            [this]( AiCli::Context input ) {
+                if ( input == AiCli::Context::Results )
+                    return resultLinesForAi();
+                AiPanel::Lines selected;
+                selected.lines = lastFocusedView_->getSelectedFileLines();
+                selected.description = tr( "%1 lines" ).arg( selected.lines.size() );
+                if ( selected.lines.empty() )
+                    selected.error = tr( "No text is selected in the log" );
+                return selected;
+            } );
     connect( aiPanel_, &AiPanel::lineRequested, this, [this]( qint64 line ) {
         // (the file could have been truncated since the analysis)
         if ( line < logData_->getNbLine() )
@@ -781,6 +948,14 @@ void CrawlerWidget::setup()
     splitterSizes += 100;
     splitterSizes += DEFAULT_AI_PANEL_SIZE;
     setSizes( splitterSizes );
+
+    lineTimesThread_ = new LineTimesThread( this );
+    connect( lineTimesThread_, SIGNAL( finished() ), this, SLOT( lineTimesFound() ) );
+    const bool sorted =
+        Persistent<Configuration>( "settings" )->isFilteredSortedByTime();
+    sortByTimeCheck->setChecked( sorted );
+    logFilteredData_->setSortedByTime( sorted );
+    connect( sortByTimeCheck, SIGNAL( toggled( bool ) ), this, SLOT( sortByTimeChanged( bool ) ) );
 
     // Default search checkboxes
     auto config = Persistent<Configuration>( "settings" );
@@ -890,6 +1065,27 @@ void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
 
     nbMatches_ = 0;
 
+    // Set the pattern case insensitive if needed
+    QRegularExpression::PatternOptions patternOptions =
+            QRegularExpression::UseUnicodePropertiesOption
+            | QRegularExpression::OptimizeOnFirstUsageOption;
+
+    if ( ignoreCaseCheck->checkState() == Qt::Checked )
+        patternOptions |= QRegularExpression::CaseInsensitiveOption;
+
+    // The colors are only for the search of the keywords
+    const bool is_keyword_search =
+        !searchText.isEmpty() && searchText == searchedRegexp_;
+    keywordHighlighter_.setKeywords( is_keyword_search ?
+            searchedKeywords_ : QList<SearchedKeyword>(), patternOptions );
+    filteredView->setKeywordHighlighter( keywordHighlighter_ );
+
+    // The results are only sorted once the search is finished
+    lineTimesThread_->interrupt();
+    lineTimesPending_ = false;
+    lineTimesNewSearch_ = true;
+    logFilteredData_->setLineTimes( nullptr );
+
     // Clear and recompute the content of the filtered window.
     logFilteredData_->clearSearch();
     filteredView->updateData();
@@ -904,7 +1100,9 @@ void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
         // Determine the type of regexp depending on the config
         static std::shared_ptr<Configuration> config =
             Persistent<Configuration>( "settings" );
-        switch ( config->mainRegexpType() ) {
+        const auto type = is_keyword_search ?
+            ExtendedRegexp : config->mainRegexpType();
+        switch ( type ) {
             case FixedString:
                 pattern = QRegularExpression::escape(searchText);
                 break;
@@ -912,14 +1110,6 @@ void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
                 pattern = searchText;
                 break;
         }
-
-        // Set the pattern case insensitive if needed
-        QRegularExpression::PatternOptions patternOptions =
-                QRegularExpression::UseUnicodePropertiesOption
-                | QRegularExpression::OptimizeOnFirstUsageOption;
-
-        if ( ignoreCaseCheck->checkState() == Qt::Checked )
-            patternOptions |= QRegularExpression::CaseInsensitiveOption;
 
         // Constructs the regexp
         QRegularExpression regexp( pattern, patternOptions );

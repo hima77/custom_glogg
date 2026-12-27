@@ -37,6 +37,8 @@ enum class Context {
     None = 0,       // Only the prompt
     Selection,      // The text selected is added to the prompt
     File,           // The tool is allowed to read the log file
+    Results,        // The search results are added to the prompt
+    ResultsFile,    // The tool is allowed to read a file with the search results
 };
 
 // Name to display to the user
@@ -64,7 +66,8 @@ QStringList parseCodexModels( const QByteArray& json );
 QStringList runArguments( Provider provider, const QString& model,
         Context context, const QString& log_file );
 
-// Build the full prompt.
+// Build the full prompt. The selection can also be the search results, already
+// formatted, and log_file the file containing them.
 QString buildPrompt( const QString& user_prompt, Context context,
         const QString& log_file, const QString& selection );
 

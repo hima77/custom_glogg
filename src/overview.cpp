@@ -117,8 +117,8 @@ void Overview::recalculatesLines()
         if ( linesInFile_ > 0 ) {
             for ( int i = 0; i < logFilteredData_->getNbLine(); i++ ) {
                 LogFilteredData::FilteredLineType line_type =
-                    logFilteredData_->filteredLineTypeByIndex( i );
-                int line = (int) logFilteredData_->getMatchingLineNumber( i );
+                    logFilteredData_->typeInFileOrder( i );
+                int line = (int) logFilteredData_->lineInFileOrder( i );
                 int position = (int)( (qint64)line * height_ / linesInFile_ );
                 if ( line_type == LogFilteredData::Match ) {
                     if ( ( ! matchLines_.isEmpty() ) && matchLines_.last().position() == position ) {

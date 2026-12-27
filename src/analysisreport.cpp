@@ -309,6 +309,7 @@ QString AnalysisReport::toHtml( bool links ) const
     html += "<h2>" + name.toHtmlEscaped() + "</h2>\n<p>"
         + k( "시나리오: " ) + scenarioText().toHtmlEscaped() + "<br>"
         + k( "로그 파일: " ) + logFile.toHtmlEscaped() + "<br>"
+        + ( input.isEmpty() ? QString() : k( "입력 데이터: " ) + input.toHtmlEscaped() + "<br>" )
         + ( otherFiles().isEmpty() ? QString() :
                 k( "함께 사용한 로그: " ) + otherFiles().toHtmlEscaped() + "<br>" )
         + k( "구간: " ) + timeline.entries[occurrence.first].displayTime( true ) + " ~ "
@@ -392,6 +393,7 @@ QString AnalysisReport::toMarkdown() const
     QString text = "# " + name + "\n\n"
         + k( "- 시나리오: " ) + scenarioText().replace( "\n", " " ) + "\n"
         + k( "- 로그 파일: " ) + logFile + "\n"
+        + ( input.isEmpty() ? QString() : k( "- 입력 데이터: " ) + input + "\n" )
         + ( otherFiles().isEmpty() ? QString() :
                 k( "- 함께 사용한 로그: " ) + otherFiles() + "\n" )
         + k( "- 구간: " ) + timeline.entries[occurrence.first].displayTime( true ) + " ~ "

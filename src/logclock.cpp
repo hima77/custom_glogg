@@ -27,6 +27,8 @@ namespace {
     const double MAX_DISTANCE = 60.0;
     // Tolerance when comparing the offsets given by two anchors (ms)
     const double SAME_OFFSET = 60.0;
+    // The message is written just after its time was read (ms)
+    const int SYNC_ERROR = 5;
     // Delay between the event in the kernel and in logcat (ms)
     const double MAX_DELAY = 40.0;
 
@@ -51,6 +53,11 @@ void LogClock::addWallState( qint64 wall, const QString& state )
 void LogClock::addUtc( double kernel, qint64 utc, int precision )
 {
     utc_ << Utc{ kernel, utc, precision };
+}
+
+void LogClock::addSync( double kernel, qint64 wall )
+{
+    syncs_ << Sync{ kernel, wall };
 }
 
 void LogClock::setBoot( qint64 wall )
@@ -80,9 +87,13 @@ void LogClock::build()
     std::sort( utc_.begin(), utc_.end(),
             []( const Utc& a, const Utc& b ) { return a.kernel < b.kernel; } );
 
+    for ( const Sync& sync : syncs_ )
+        addAnchor( { sync.kernel, sync.wall - sync.kernel * 1000, SYNC_ERROR,
+                "!@Sync", true } );
     findUtcAnchors();
     findExactAnchors();
     findApproximateAnchors();
+    removeUselessAnchors();
     removeDelays();
 }
 
@@ -105,6 +116,16 @@ void LogClock::findUtcAnchors()
     for ( const Utc& utc : utc_ ) {
         if ( utc.precision > 100 )
             continue;
+        for ( const Sync& sync : syncs_ ) {
+            if ( std::abs( sync.kernel - utc.kernel ) > MAX_DISTANCE )
+                continue;
+            const double difference = ( sync.wall - sync.kernel * 1000 )
+                - ( utc.utc - utc.kernel * 1000 );
+            const qint64 zone = roundToQuarter( difference );
+            if ( std::abs( difference - zone ) < 100
+                    && std::abs( zone ) <= 14 * 4 * QUARTER )
+                ++votes[zone];
+        }
         for ( const KernelState& k : kernelStates_ ) {
             if ( !k.exact || std::abs( k.kernel - utc.kernel ) > MAX_DISTANCE )
                 continue;
@@ -141,7 +162,7 @@ void LogClock::findUtcAnchors()
 
     for ( const Utc& utc : utc_ )
         addAnchor( { utc.kernel, utc.utc + zone - utc.kernel * 1000,
-                utc.precision, "UTC" } );
+                utc.precision, "UTC", false } );
 }
 
 // The same event is in both logs
@@ -199,7 +220,8 @@ void LogClock::findExactAnchors()
         }
 
         if ( best_score >= 0 && !ambiguous )
-            found << Anchor{ k.kernel, best_offset, 20, "USB_STATE=" + k.state };
+            found << Anchor{ k.kernel, best_offset, 20, "USB_STATE=" + k.state,
+                false };
     }
 
     for ( const Anchor& anchor : found )
@@ -284,11 +306,30 @@ void LogClock::findApproximateAnchors()
     for ( const Pair& pair : pairs ) {
         const double time = kernel[pair.kernel].time / 1000;
         if ( pair.confirmed && !convert( time ).valid )
-            found << Anchor{ time, pair.offset, 30, "usblog SET_CON" };
+            found << Anchor{ time, pair.offset, 30, "usblog SET_CON", false };
     }
 
     for ( const Anchor& anchor : found )
         addAnchor( anchor );
+}
+
+// If the device was not suspended between two !@Sync, nothing else is needed
+void LogClock::removeUselessAnchors()
+{
+    QList<Anchor> kept;
+    for ( int i = 0; i < anchors_.size(); ++i ) {
+        int previous = i;
+        while ( previous >= 0 && !anchors_[previous].sync )
+            --previous;
+        int next = i;
+        while ( next < anchors_.size() && !anchors_[next].sync )
+            ++next;
+        if ( anchors_[i].sync || previous < 0 || next >= anchors_.size()
+                || std::abs( anchors_[previous].offset - anchors_[next].offset )
+                    > SAME_OFFSET )
+            kept << anchors_[i];
+    }
+    anchors_ = kept;
 }
 
 // The events are received by logcat with a delay which is not constant, so the
@@ -311,9 +352,18 @@ void LogClock::removeDelays()
             lowest = std::min( lowest, anchors_[i].offset );
             last = i;
         }
-        for ( int i = first; i <= last; ++i )
-            if ( anchors_[i].error <= SAME_OFFSET )
-                anchors_[i].offset = lowest;
+        for ( int i = first; i <= last; ++i ) {
+            if ( anchors_[i].error > SAME_OFFSET || anchors_[i].sync )
+                continue;
+            // The closest !@Sync of the period is even better
+            int best = -1;
+            for ( int j = first; j <= last; ++j )
+                if ( anchors_[j].sync && ( best < 0
+                        || std::abs( anchors_[j].kernel - anchors_[i].kernel )
+                            < std::abs( anchors_[best].kernel - anchors_[i].kernel ) ) )
+                    best = j;
+            anchors_[i].offset = ( best >= 0 ) ? anchors_[best].offset : lowest;
+        }
         first = last + 1;
     }
 }

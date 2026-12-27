@@ -39,6 +39,7 @@ class LogClock
         double offset;      // wall clock - kernel, in ms
         int error;          // ms
         QString source;     // what has been used
+        bool sync;          // from addSync()
     };
 
     struct Conversion {
@@ -52,6 +53,9 @@ class LogClock
     void addKernelState( double kernel, const QString& state, bool exact );
     // The same change seen in logcat
     void addWallState( qint64 wall, const QString& state );
+    // Kernel message giving the wall clock time (!@Sync of the watchdog). This is the
+    // best source: the others are only used where there is none.
+    void addSync( double kernel, qint64 wall );
     // The device has booted after this time: the previous states are useless
     void setBoot( qint64 wall );
     // Kernel message giving the UTC time
@@ -69,10 +73,12 @@ class LogClock
   private:
     struct KernelState { double kernel; QString state; bool exact; };
     struct WallState { qint64 wall; QString state; };
+    struct Sync { double kernel; qint64 wall; };
     struct Utc { double kernel; qint64 utc; int precision; };
 
     void addAnchor( const Anchor& anchor );
     void findUtcAnchors();
+    void removeUselessAnchors();
     void findExactAnchors();
     void findApproximateAnchors();
     void removeDelays();
@@ -80,6 +86,7 @@ class LogClock
     QList<KernelState> kernelStates_;
     QList<WallState> wallStates_;
     QList<Utc> utc_;
+    QList<Sync> syncs_;
     qint64 lastWall_ = -1;
     qint64 boot_ = -1;
 

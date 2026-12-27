@@ -24,8 +24,10 @@
 #include "log.h"
 
 #include <QString>
+#include <algorithm>
 #include <cassert>
 #include <limits>
+#include <numeric>
 
 #include "utils.h"
 #include "logdata.h"
@@ -123,7 +125,7 @@ void LogFilteredData::clearSearch()
     matching_lines_.clear();
     maxLength_        = 0;
     nbLinesProcessed_ = 0;
-    filteredItemsCacheDirty_ = true;
+    invalidateCaches();
 }
 
 qint64 LogFilteredData::getMatchingLineNumber( int matchNum ) const
@@ -165,6 +167,11 @@ LineNumber LogFilteredData::getNbMarks() const
 LogFilteredData::FilteredLineType
     LogFilteredData::filteredLineTypeByIndex( int index ) const
 {
+    return typeInFileOrder( toFileOrder( index ) );
+}
+
+LogFilteredData::FilteredLineType LogFilteredData::typeInFileOrder( int index ) const
+{
     // If we are only showing one type, the line is there because
     // it is of this type.
     if ( visibility_ == MatchesOnly )
@@ -189,7 +196,7 @@ void LogFilteredData::addMark( qint64 line, QChar mark )
         marks_.addMark( line, mark );
         maxLengthMarks_ = qMax( maxLengthMarks_,
                 sourceLogData_->getLineLength( line ) );
-        filteredItemsCacheDirty_ = true;
+        invalidateCaches();
     }
     else
         LOG(logERROR) << "LogFilteredData::addMark\
@@ -237,7 +244,7 @@ qint64 LogFilteredData::getMarkBefore( qint64 line ) const
 void LogFilteredData::deleteMark( QChar mark )
 {
     marks_.deleteMark( mark );
-    filteredItemsCacheDirty_ = true;
+    invalidateCaches();
 
     // FIXME: maxLengthMarks_
 }
@@ -245,7 +252,7 @@ void LogFilteredData::deleteMark( QChar mark )
 void LogFilteredData::deleteMark( qint64 line )
 {
     marks_.deleteMark( line );
-    filteredItemsCacheDirty_ = true;
+    invalidateCaches();
 
     // Now update the max length if needed
     if ( sourceLogData_->getLineLength( line ) >= maxLengthMarks_ ) {
@@ -263,13 +270,14 @@ void LogFilteredData::deleteMark( qint64 line )
 void LogFilteredData::clearMarks()
 {
     marks_.clear();
-    filteredItemsCacheDirty_ = true;
+    invalidateCaches();
     maxLengthMarks_ = 0;
 }
 
 void LogFilteredData::setVisibility( Visibility visi )
 {
     visibility_ = visi;
+    orderDirty_ = true;
 }
 
 //
@@ -282,12 +290,101 @@ void LogFilteredData::handleSearchProgressed( int nbMatches, int progress, qint6
 
     // searchDone_ = true;
     workerThread_.getSearchResult( &maxLength_, &matching_lines_, &nbLinesProcessed_ );
-    filteredItemsCacheDirty_ = true;
+    invalidateCaches();
 
     emit searchProgressed( nbMatches, progress, initial_position );
 }
 
+void LogFilteredData::setLineTimes( std::shared_ptr<const LineTimes> times )
+{
+    lineTimes_ = times;
+    orderDirty_ = true;
+}
+
+void LogFilteredData::setSortedByTime( bool sorted )
+{
+    sortedByTime_ = sorted;
+    orderDirty_ = true;
+}
+
+LineTime LogFilteredData::getLineTime( int index ) const
+{
+    return lineTimes_ ? lineTimes_->find( findLogDataLine( index ) )
+        : LineTime{ false, false, 0 };
+}
+
+bool LogFilteredData::hasConvertedTimes() const
+{
+    return lineTimes_ && lineTimes_->hasConverted();
+}
+
+std::vector<qint64> LogFilteredData::getAllLines() const
+{
+    if ( filteredItemsCacheDirty_ )
+        regenerateFilteredItemsCache();
+
+    std::vector<qint64> lines;
+    lines.reserve( filteredItemsCache_.size() );
+    for ( const FilteredItem& item : filteredItemsCache_ )
+        lines.push_back( item.lineNumber() );
+    return lines;
+}
+
+void LogFilteredData::invalidateCaches()
+{
+    filteredItemsCacheDirty_ = true;
+    orderDirty_ = true;
+}
+
+void LogFilteredData::updateOrder() const
+{
+    if ( !orderDirty_ )
+        return;
+    orderDirty_ = false;
+    order_.clear();
+    ranks_.clear();
+    if ( !sortedByTime_ || !lineTimes_ )
+        return;
+
+    // Lines without a time are at the end
+    const qint64 nb_lines = doGetNbLine();
+    std::vector<qint64> times( nb_lines, std::numeric_limits<qint64>::max() );
+    auto item = lineTimes_->items().begin();
+    const auto end = lineTimes_->items().end();
+    for ( qint64 i = 0; i < nb_lines && item != end; ++i ) {
+        const qint64 line = lineInFileOrder( i );
+        while ( item != end && item->line < line )
+            ++item;
+        if ( item != end && item->line == line && item->time.valid )
+            times[i] = item->time.wall;
+    }
+    // Nothing to do for most of the logs
+    if ( std::is_sorted( times.begin(), times.end() ) )
+        return;
+
+    order_.resize( nb_lines );
+    std::iota( order_.begin(), order_.end(), 0 );
+    // (the order of the file is kept for the same time)
+    std::stable_sort( order_.begin(), order_.end(),
+            [&times]( quint32 a, quint32 b ) { return times[a] < times[b]; } );
+    ranks_.resize( nb_lines );
+    for ( qint64 i = 0; i < nb_lines; ++i )
+        ranks_[order_[i]] = i;
+}
+
+qint64 LogFilteredData::toFileOrder( qint64 index ) const
+{
+    updateOrder();
+    return ( index >= 0 && index < static_cast<qint64>( order_.size() ) ) ?
+        order_[index] : index;
+}
+
 LineNumber LogFilteredData::findLogDataLine( LineNumber lineNum ) const
+{
+    return lineInFileOrder( toFileOrder( lineNum ) );
+}
+
+LineNumber LogFilteredData::lineInFileOrder( LineNumber lineNum ) const
 {
     LineNumber line = std::numeric_limits<LineNumber>::max();
     if ( visibility_ == MatchesOnly ) {
@@ -342,6 +439,10 @@ LineNumber LogFilteredData::findFilteredLine( LineNumber lineNum ) const
                                       filteredItemsCache_.end(),
                                       lineNum );
     }
+
+    updateOrder();
+    if ( !ranks_.empty() )
+        lineIndex = ranks_[std::min<size_t>( lineIndex, ranks_.size() - 1 )];
 
     return lineIndex;
 }

@@ -25,6 +25,8 @@
 
 #include "selection.h"
 
+#include <algorithm>
+
 #include "data/abstractlogdata.h"
 
 Selection::Selection()
@@ -42,8 +44,7 @@ Selection::Selection()
 void Selection::selectPortion( int line, int start_column, int end_column )
 {
     // First unselect any whole line or range
-    selectedLine_ = -1;
-    selectedRange_.startLine = -1;
+    clear();
 
     selectedPartial_.line = line;
     selectedPartial_.startColumn = qMin ( start_column, end_column );
@@ -53,8 +54,7 @@ void Selection::selectPortion( int line, int start_column, int end_column )
 void Selection::selectRange( int start_line, int end_line )
 {
     // First unselect any whole line and portion
-    selectedLine_ = -1;
-    selectedPartial_.line = -1;
+    clear();
 
     selectedRange_.startLine = qMin ( start_line, end_line );
     selectedRange_.endLine   = qMax ( start_line, end_line );
@@ -72,14 +72,36 @@ void Selection::selectRangeFromPrevious( int line )
         previous_line = selectedRange_.firstLine;
     else if ( selectedPartial_.line >= 0 )
         previous_line = selectedPartial_.line;
+    else if ( !selectedLines_.isEmpty() )
+        previous_line = lastToggledLine_;
     else
         previous_line = 0;
 
     selectRange( previous_line, line );
 }
 
+void Selection::toggleLine( int line )
+{
+    QList<int> lines = getLines();
+    const auto position = std::lower_bound( lines.begin(), lines.end(), line );
+    if ( position != lines.end() && *position == line )
+        lines.erase( position );
+    else
+        lines.insert( position, line );
+
+    clear();
+    if ( lines.size() == 1 )
+        selectedLine_ = lines.first();
+    else
+        selectedLines_ = lines;
+    lastToggledLine_ = line;
+}
+
 void Selection::crop( int last_line )
 {
+    while ( !selectedLines_.isEmpty() && selectedLines_.last() > last_line )
+        selectedLines_.removeLast();
+
     if ( selectedLine_ > last_line )
         selectedLine_ = -1;
 
@@ -114,7 +136,7 @@ bool Selection::isLineSelected( int line ) const
         return ( ( line >= selectedRange_.startLine )
                 && ( line <= selectedRange_.endLine ) );
     else
-        return false;
+        return std::binary_search( selectedLines_.begin(), selectedLines_.end(), line );
 }
 
 qint64 Selection::selectedLine() const
@@ -134,6 +156,8 @@ QList<int> Selection::getLines() const
         for ( int i = selectedRange_.startLine;
                 i <= selectedRange_.endLine; i++ )
             selection.append( i );
+    else
+        selection = selectedLines_;
 
     return selection;
 }
@@ -157,6 +181,12 @@ QString Selection::getSelectedText( const AbstractLogData* logData ) const
                 selectedRange_.endLine - selectedRange_.startLine + 1 );
         text = list.join( "\n" );
     }
+    else {
+        QStringList list;
+        for ( int line : selectedLines_ )
+            list << logData->getLineString( line );
+        text = list.join( "\n" );
+    }
 
     return text;
 }
@@ -176,6 +206,9 @@ FilePosition Selection::getNextPosition() const
         line   = selectedPartial_.line;
         column = selectedPartial_.endColumn + 1;
     }
+    else if ( !selectedLines_.isEmpty() ) {
+        line = selectedLines_.last() + 1;
+    }
 
     return FilePosition( line, column );
 }
@@ -194,6 +227,9 @@ FilePosition Selection::getPreviousPosition() const
     else if ( selectedPartial_.line >= 0 ) {
         line   = selectedPartial_.line;
         column = qMax( selectedPartial_.startColumn - 1, 0 );
+    }
+    else if ( !selectedLines_.isEmpty() ) {
+        line = selectedLines_.first();
     }
 
     return FilePosition( line, column );

@@ -52,6 +52,7 @@ const QList<UsbLane>& all()
         { "configfs", "configfs (composite / android_work)", driver },
         { "battery", "sec_battery / charger", driver },
         { "host", "Host controller (xHCI / hub)", driver },
+        { "kernel", "Kernel (others)", driver },
         { "init", "init", native },
         { "adbd", "adbd", native },
         { "hal", "USB HAL", hal },
@@ -185,12 +186,12 @@ QString laneFromUsbLog( const QString& group, const QString& message )
     return QString();
 }
 
-qint64 toMs( int year, int month, int day, const QString& time )
+// Returns whether the key is new
+bool addTo( QSet<QString>* set, const QString& key )
 {
-    // (more than 3 decimals are possible)
-    return QDateTime( QDate( year, month, day ),
-            QTime::fromString( time.left( 12 ), "HH:mm:ss.zzz" ),
-            Qt::UTC ).toMSecsSinceEpoch();
+    const int size = set->size();
+    set->insert( key );
+    return set->size() > size;
 }
 
 }
@@ -215,8 +216,26 @@ QString UsbLogEntry::displayTime( bool with_date ) const
 //
 
 UsbLogParser::UsbLogParser( int year, const QString& file )
-    : year_( year ), files_( file )
+    : UsbLogParser( QDate( year, 12, 24 ), file )
 {
+}
+
+UsbLogParser::UsbLogParser( const QDate& capture, const QString& file ) : files_( file )
+{
+    lineClock_.setCaptureDate( capture );
+}
+
+void UsbLogParser::setLines( std::vector<qint64> lines, bool keep_all )
+{
+    restricted_ = true;
+    keepAll_ = keep_all;
+    lines_ = std::move( lines );
+}
+
+bool UsbLogParser::isWanted( qint64 line ) const
+{
+    return !restricted_ || ( files_.size() == 1
+            && std::binary_search( lines_.begin(), lines_.end(), line ) );
 }
 
 void UsbLogParser::startFile( const QString& file )
@@ -247,16 +266,30 @@ UsbLogParser::Section UsbLogParser::sectionFromTitle( const QString& title )
     return Section::Ignored;
 }
 
+void UsbLogParser::setSection( qint64 line, Section section )
+{
+    section_ = section;
+    // (the other files are not displayed)
+    if ( files_.size() == 1 )
+        lineClock_.addSection( line, section == Section::LastKmsg ? LineClock::Previous :
+                section == Section::Kernel || section == Section::UsbLog ?
+                    LineClock::Current : LineClock::Unknown );
+}
+
 void UsbLogParser::addLine( qint64 line, const QString& text )
 {
     if ( text.startsWith( "------ " ) && text.trimmed().endsWith( " ------" ) ) {
-        section_ = sectionFromTitle( text.mid( 7 ) );
+        setSection( line, sectionFromTitle( text.mid( 7 ) ) );
         usbLogGroup_.clear();
         return;
     }
 
-    if ( text.startsWith( "== dumpstate: " ) )
+    if ( text.startsWith( "== dumpstate: " ) ) {
         dumpState_ = true;
+        const QDate date = QDate::fromString( text.mid( 14, 10 ), "yyyy-MM-dd" );
+        if ( date.isValid() )
+            lineClock_.setCaptureDate( date );
+    }
 
     switch ( section_ ) {
         case Section::Ignored:
@@ -307,29 +340,30 @@ void UsbLogParser::addLogcat( qint64 line, const QString& text )
     if ( !match.hasMatch() )
         return;
 
-    const int year = match.capturedLength( 1 ) ? 
-        match.captured( 1 ).toInt() + ( saved ? 2000 : 0 ) : year_;
-    const qint64 wall = toMs( year, match.captured( 2 ).toInt(),
+    // (the year is ignored so that all times are consistent)
+    const qint64 wall = lineClock_.toWall( match.captured( 2 ).toInt(),
             match.captured( 3 ).toInt(), match.captured( 4 ) );
     lastWall_ = qMax( lastWall_, wall );
     fileWall_ = wall;
 
     const QString message = match.captured( 7 );
-    const QString lane = laneFromLogcat( match.captured( 6 ), message );
+    QString lane = laneFromLogcat( match.captured( 6 ), message );
+    if ( lane.isEmpty() && keepAll_ && isWanted( line ) )
+        lane = "app";
     if ( lane.isEmpty() )
         return;
 
     // The same message can be in several sections or files
     const QString key = QString::number( wall ) + " " + match.captured( 5 ) + " "
         + match.captured( 6 ) + ":" + message;
-    if ( seen_.contains( key ) )
+    if ( addTo( &seen_, key ) ) {
+        static const QRegularExpression state( "USB UEVENT: .*\\bUSB_STATE=(\\w+)" );
+        const auto state_match = state.match( message );
+        if ( state_match.hasMatch() )
+            clock_.addWallState( wall, state_match.captured( 1 ) );
+    }
+    if ( !isWanted( line ) || !addTo( &kept_, key ) )
         return;
-    seen_.insert( key );
-
-    static const QRegularExpression state( "USB UEVENT: .*\\bUSB_STATE=(\\w+)" );
-    const auto state_match = state.match( message );
-    if ( state_match.hasMatch() )
-        clock_.addWallState( wall, state_match.captured( 1 ) );
 
     entries_ << UsbLogEntry{ files_.size() - 1, line, text, UsbLogEntry::Logcat, lane, 0, true, wall, 0,
         match.captured( 6 ) + ": " + message };
@@ -350,36 +384,50 @@ void UsbLogParser::addKernel( qint64 line, const QString& text,
     const double time = match.captured( 1 ).toDouble();
     const QString message = match.captured( 2 );
 
-    if ( source == UsbLogEntry::Kernel ) {
-        static const QRegularExpression utc( "^PM: suspend (?:entry|exit) "
-                "(\\d{4})-(\\d\\d)-(\\d\\d) (\\d\\d:\\d\\d:\\d\\d\\.\\d{3})\\d* UTC" );
-        const auto utc_match = utc.match( message );
-        if ( utc_match.hasMatch() )
-            clock_.addUtc( time, toMs( utc_match.captured( 1 ).toInt(),
-                        utc_match.captured( 2 ).toInt(),
-                        utc_match.captured( 3 ).toInt(),
-                        utc_match.captured( 4 ) ), 10 );
-    }
+    addKernelTime( source == UsbLogEntry::Kernel ? &clock_ : &previousClock_, time,
+            message );
 
-    const QString lane = laneFromKernel( message );
+    QString lane = laneFromKernel( message );
+    if ( lane.isEmpty() && keepAll_ && isWanted( line ) )
+        lane = "kernel";
     if ( lane.isEmpty() )
         return;
 
     // The same message can be in both dmesg and ap_klog
     const QString key = match.captured( 1 ) + message;
-    if ( seen_.contains( key ) )
-        return;
-    seen_.insert( key );
-
-    if ( source == UsbLogEntry::Kernel ) {
+    if ( addTo( &seen_, key ) && source == UsbLogEntry::Kernel ) {
         static const QRegularExpression state( "sent uevent USB_STATE=(\\w+)" );
         const auto state_match = state.match( message );
         if ( state_match.hasMatch() )
             clock_.addKernelState( time, state_match.captured( 1 ), true );
     }
+    if ( !isWanted( line ) || !addTo( &kept_, key ) )
+        return;
 
     entries_ << UsbLogEntry{ files_.size() - 1, line, text, source, lane, time, false, 0, 0,
         message };
+}
+
+// Look for a wall clock time written in the kernel log
+void UsbLogParser::addKernelTime( LogClock* clock, double time, const QString& message )
+{
+    if ( message.startsWith( "!@Sync" ) ) {
+        // Local time
+        static const QRegularExpression sync( "\\[\\d{4}-(\\d\\d)-(\\d\\d) "
+                "(\\d\\d:\\d\\d:\\d\\d\\.\\d{3})\\]\\s*$" );
+        const auto match = sync.match( message );
+        if ( match.hasMatch() )
+            clock->addSync( time, lineClock_.toWall( match.captured( 1 ).toInt(),
+                        match.captured( 2 ).toInt(), match.captured( 3 ) ) );
+    }
+    else if ( message.startsWith( "PM: suspend" ) ) {
+        static const QRegularExpression utc( "^PM: suspend (?:entry|exit) "
+                "\\d{4}-(\\d\\d)-(\\d\\d) (\\d\\d:\\d\\d:\\d\\d\\.\\d{3})\\d* UTC" );
+        const auto match = utc.match( message );
+        if ( match.hasMatch() )
+            clock->addUtc( time, lineClock_.toWall( match.captured( 1 ).toInt(),
+                        match.captured( 2 ).toInt(), match.captured( 3 ) ), 10 );
+    }
 }
 
 void UsbLogParser::addUsbLog( qint64 line, const QString& text )
@@ -398,7 +446,7 @@ void UsbLogParser::addUsbLog( qint64 line, const QString& text )
         const auto sync_match = sync.match( text );
         if ( sync_match.hasMatch() )
             clock_.addUtc( sync_match.captured( 4 ).toDouble(),
-                    toMs( year_, sync_match.captured( 1 ).toInt(),
+                    lineClock_.toWall( sync_match.captured( 1 ).toInt(),
                         sync_match.captured( 2 ).toInt(),
                         sync_match.captured( 3 ) + ".000" ), 1000 );
         return;
@@ -406,7 +454,9 @@ void UsbLogParser::addUsbLog( qint64 line, const QString& text )
 
     const double time = match.captured( 1 ).toDouble();
     const QString message = match.captured( 2 );
-    const QString lane = laneFromUsbLog( usbLogGroup_, message );
+    QString lane = laneFromUsbLog( usbLogGroup_, message );
+    if ( lane.isEmpty() && keepAll_ && isWanted( line ) )
+        lane = "kernel";
     if ( lane.isEmpty() )
         return;
 
@@ -414,6 +464,8 @@ void UsbLogParser::addUsbLog( qint64 line, const QString& text )
         clock_.addKernelState( time, "CONNECTED", false );
     else if ( message.startsWith( "SET_CON" ) )
         clock_.addKernelState( time, "CONFIGURED", false );
+    if ( !isWanted( line ) )
+        return;
 
     entries_ << UsbLogEntry{ files_.size() - 1, line, text, UsbLogEntry::UsbLog, lane, time, false, 0, 0,
         message };
@@ -423,6 +475,8 @@ UsbTimeline UsbLogParser::finish()
 {
     clock_.setLastWall( lastWall_ );
     clock_.build();
+    previousClock_.build();
+    lineClock_.setKernelClocks( clock_, previousClock_ );
 
     for ( UsbLogEntry& entry : entries_ ) {
         // (the previous boot has another clock)
@@ -444,6 +498,7 @@ UsbTimeline UsbLogParser::finish()
     timeline.files = files_;
     timeline.entries = entries_;
     timeline.anchors = clock_.anchors();
+    timeline.clock = lineClock_;
 
     return timeline;
 }
@@ -464,12 +519,25 @@ UsbLogExtractor::~UsbLogExtractor()
     wait();
 }
 
+void UsbLogExtractor::setLines( std::vector<qint64> lines )
+{
+    restricted_ = true;
+    lines_ = std::move( lines );
+}
+
 void UsbLogExtractor::run()
+{
+    extract();
+}
+
+void UsbLogExtractor::extract()
 {
     static const int CHUNK = 5000;
 
     const qint64 nb_lines = logData_->getNbLine();
-    UsbLogParser parser( QDate::currentDate().year(), fileName_ );
+    UsbLogParser parser( QFileInfo( fileName_ ).lastModified().date(), fileName_ );
+    if ( restricted_ )
+        parser.setLines( lines_, lines_.size() <= static_cast<size_t>( MAX_KEPT_LINES ) );
 
     for ( qint64 first = 0; first < nb_lines && !interrupted_; first += CHUNK ) {
         emit progressed( static_cast<int>( first * 100 / nb_lines ) );

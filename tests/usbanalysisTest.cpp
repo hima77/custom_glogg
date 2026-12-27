@@ -495,3 +495,142 @@ TEST_F( AnalysisTest, ScenarioIsTracedBack ) {
     ASSERT_THAT( report.toMarkdown().contains( QString::fromUtf8(
                     "| a &lt;b> | 높음 | r | L12 |" ) ), Eq( true ) );
 }
+
+//
+// !@Sync and time of all the lines
+//
+
+TEST( LogClockTest, SyncIsPreferred ) {
+    LogClock clock;
+    clock.addSync( 100.0, 1100000 );
+    clock.addSync( 130.0, 1130002 );
+    // (received late, and only accurate to 1 s)
+    clock.addKernelState( 110.0, "CONNECTED", true );
+    clock.addWallState( 1110030, "CONNECTED" );
+    clock.addUtc( 120.0, 1119100, 1000 );
+    clock.build();
+    ASSERT_THAT( clock.anchors().size(), Eq( 2 ) );
+    ASSERT_THAT( clock.convert( 100.0 ).wall, Eq( 1100000 ) );
+    ASSERT_THAT( clock.convert( 110.0 ).wall, AllOf( Ge( 1110000 ), Le( 1110002 ) ) );
+    ASSERT_THAT( clock.convert( 110.0 ).error, Le( 5 ) );
+}
+
+TEST( LogClockTest, SyncCorrectsTheOtherAnchorsOfTheSamePeriod ) {
+    LogClock clock;
+    clock.addSync( 100.0, 1100010 );
+    clock.addKernelState( 110.0, "CONNECTED", true );
+    clock.addWallState( 1110040, "CONNECTED" );
+    clock.build();
+    ASSERT_THAT( clock.convert( 110.0 ).wall, Eq( 1110010 ) );
+}
+
+TEST( LogClockTest, SyncOnBothSidesOfASuspend ) {
+    LogClock clock;
+    clock.addSync( 100.0, 1100000 );
+    clock.addSync( 130.0, 2130000 );
+    // The device was suspended here (UTC, 9 hours before)
+    clock.addUtc( 120.0, 1120000 - 9 * 3600 * 1000, 10 );
+    clock.addUtc( 120.1, 2120100 - 9 * 3600 * 1000, 10 );
+    clock.build();
+    ASSERT_THAT( clock.convert( 119.0 ).wall, Eq( 1119000 ) );
+    ASSERT_THAT( clock.convert( 121.0 ).wall, Eq( 2121000 ) );
+}
+
+namespace {
+QString timeOf( const UsbTimeline& timeline, const QStringList& lines, int line )
+{
+    const LineTime time = timeline.clock.time( line, lines[line] );
+    return ( time.valid && time.converted ? "~" : "" ) + time.toString();
+}
+}
+
+TEST( LineClockTest, KernelLogAlone ) {
+    const QStringList lines = {
+        "[176560.000000] [3:  kworker: 1] something",
+        "[176561.321318] [3:       watchdog: 2874] !@Sync: 5882 heap(MB): 211 / 235 "
+            "FD: 1711 Threads: 652 [2026-12-26 00:14:52.142]",
+        "<6>[176562.321318][ T2874] else",
+        "  continuation",
+        "[176999.000000] too far" };
+    const UsbTimeline timeline = parse( lines );
+    ASSERT_THAT( timeOf( timeline, lines, 0 ), Eq( "~12-26 00:14:50.821" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 1 ), Eq( "~12-26 00:14:52.142" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 2 ), Eq( "~12-26 00:14:53.142" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 3 ), Eq( "" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 4 ), Eq( "" ) );
+}
+
+TEST( LineClockTest, EachSectionHasItsClock ) {
+    const QString sync = "[%1.000000] [3: watchdog: 2874] !@Sync: 1 [2026-12-26 %2]";
+    const QStringList lines = {
+        "== dumpstate: 2026-12-26 00:16:05",
+        "------ KERNEL LOG (dmesg) ------",
+        sync.arg( 50 ).arg( "10:00:00.000" ),
+        "------ 0.1s was the duration of 'KERNEL LOG (dmesg)' ------",
+        "[   51.000000] unknown clock",
+        "------ LAST KMSG (/proc/last_kmsg) ------",
+        sync.arg( 50 ).arg( "08:00:00.000" ),
+        "[   51.000000] previous boot",
+        "------ SYSTEM LOG (logcat -v threadtime -v uid -d *:v) ------",
+        "12-26 10:00:00.500  1000  2436  4060 V Any: text",
+        "26-12-25 (GMT+09:00) 22:47:37.769 8248 D Tag: message" };
+    const UsbTimeline timeline = parse( lines );
+    ASSERT_THAT( timeOf( timeline, lines, 2 ), Eq( "~12-26 10:00:00.000" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 4 ), Eq( "" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 7 ), Eq( "~12-26 08:00:01.000" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 9 ), Eq( "12-26 10:00:00.500" ) );
+    ASSERT_THAT( timeOf( timeline, lines, 10 ), Eq( "12-25 22:47:37.769" ) );
+}
+
+TEST( LineClockTest, NewYear ) {
+    LineClock clock;
+    clock.setCaptureDate( QDate( 2027, 1, 2 ) );
+    ASSERT_THAT( clock.toWall( 12, 31, "23:59:59.999" ) + 1,
+            Eq( clock.toWall( 1, 1, "00:00:00.000" ) ) );
+}
+
+//
+// Only some lines
+//
+
+namespace {
+UsbTimeline parseSome( const QStringList& lines, const std::vector<qint64>& wanted, bool keep_all )
+{
+    UsbLogParser parser( 2026, "main.log" );
+    parser.setLines( wanted, keep_all );
+    for ( int i = 0; i < lines.size(); ++i )
+        parser.addLine( i, lines[i] );
+    parser.startFile( "sfslog.0" );
+    parser.addLine( 1, uevent( "10:00:09.000", "CONNECTED" ) );
+    return parser.finish();
+}
+}
+
+TEST( UsbLogParserTest, OnlyUsesTheWantedLinesButTheWholeClock ) {
+    const QStringList lines = {
+        "[100.000000] [3: watchdog: 2874] !@Sync: 1 [2026-12-26 10:00:00.000]",
+        sent( "101.000000", "CONNECTED" ),
+        "[102.000000] [3: kworker: 1] something else",
+        sent( "103.000000", "CONFIGURED" ),
+        "12-26 10:00:04.000  1000  2436  4060 V Any: text",
+        "no time" };
+    UsbTimeline timeline = parseSome( lines, { 2, 3, 4, 5 }, true );
+    ASSERT_THAT( timeline.entries.size(), Eq( 3 ) );
+    ASSERT_THAT( timeline.entries[0].lane, Eq( "kernel" ) );
+    ASSERT_THAT( timeline.entries[0].displayTime(), Eq( QString::fromUtf8( "≈10:00:02.000" ) ) );
+    ASSERT_THAT( timeline.entries[1].line, Eq( 3 ) );
+    ASSERT_THAT( timeline.entries[2].lane, Eq( "app" ) );
+
+    timeline = parseSome( lines, { 2, 3, 4, 5 }, false );
+    ASSERT_THAT( timeline.entries.size(), Eq( 1 ) );
+    ASSERT_THAT( timeline.entries[0].line, Eq( 3 ) );
+}
+
+TEST( UsbLogParserTest, WantedLineIsKeptIfItIsRepeatedBefore ) {
+    const QStringList lines = {
+        sent( "101.000000", "CONNECTED" ), sent( "101.000000", "CONNECTED" ),
+        sent( "101.000000", "CONNECTED" ) };
+    const UsbTimeline timeline = parseSome( lines, { 1, 2 }, true );
+    ASSERT_THAT( timeline.entries.size(), Eq( 1 ) );
+    ASSERT_THAT( timeline.entries[0].line, Eq( 1 ) );
+}

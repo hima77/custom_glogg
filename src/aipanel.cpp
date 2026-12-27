@@ -26,6 +26,8 @@
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -34,6 +36,7 @@
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStandardItemModel>
 #include <QTextCodec>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -59,10 +62,6 @@ using AiCli::Provider;
 namespace {
     const int DETECT_TIMEOUT_MS = 15000;
     const int KILL_DELAY_MS = 3000;
-
-    // Item of the context list, in addition to the values of AiCli::Context
-    const int SCENARIO_ANALYSIS = 100;
-    const int TRACE_BACK = 101;
 
     // Last lines of the error output
     QString lastLines( const QString& text, int nb )
@@ -140,9 +139,10 @@ void AiProcess::stopAndWait()
 //
 
 AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
-        LogProvider log, QWidget* parent )
+        LogProvider log, ResultsProvider results, LinesProvider lines,
+        QWidget* parent )
     : QWidget( parent ), getSelection_( selection ), getLogFile_( log_file ),
-    getLog_( log )
+    getLog_( log ), getResults_( results ), getLines_( lines )
 {
     providerBox_ = new QComboBox;
     providerBox_->setObjectName( "aiProvider" );
@@ -166,14 +166,21 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     // Do not force the width of the window
     statusLabel_->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Preferred );
 
-    contextBox_ = new QComboBox;
-    contextBox_->setObjectName( "aiContext" );
-    contextBox_->addItem( tr( "Prompt only" ), static_cast<int>( Context::None ) );
-    contextBox_->addItem( tr( "Selected text" ), static_cast<int>( Context::Selection ) );
-    contextBox_->addItem( tr( "Whole file" ), static_cast<int>( Context::File ) );
-    contextBox_->addItem( tr( "Scenario analysis (USB)" ), SCENARIO_ANALYSIS );
-    contextBox_->addItem( QString::fromUtf8( "로그에서 시퀀스 역추적" ), TRACE_BACK );
-    contextBox_->setToolTip( tr( "What the AI service can see from the log" ) );
+    taskBox_ = new QComboBox;
+    taskBox_->setObjectName( "aiTask" );
+    taskBox_->addItem( tr( "Prompt" ), static_cast<int>( Task::Prompt ) );
+    taskBox_->addItem( tr( "Scenario analysis (USB)" ), static_cast<int>( Task::Scenario ) );
+    taskBox_->addItem( QString::fromUtf8( "로그에서 시퀀스 역추적" ),
+            static_cast<int>( Task::TraceBack ) );
+    taskBox_->setToolTip( tr( "What to ask the AI" ) );
+
+    inputBox_ = new QComboBox;
+    inputBox_->setObjectName( "aiInput" );
+    inputBox_->addItem( tr( "No log" ), static_cast<int>( Context::None ) );
+    inputBox_->addItem( tr( "Selected text" ), static_cast<int>( Context::Selection ) );
+    inputBox_->addItem( tr( "Main window (whole log)" ), static_cast<int>( Context::File ) );
+    inputBox_->addItem( tr( "Search results" ), static_cast<int>( Context::Results ) );
+    inputBox_->setToolTip( tr( "Part of the log to use. It is sent to the AI service." ) );
 
     runButton_ = new QToolButton;
     runButton_->setObjectName( "aiRun" );
@@ -204,7 +211,7 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     repetitionsButton_->setObjectName( "aiRepetitions" );
     repetitionsButton_->setText( tr( "Repetitions" ) );
     repetitionsButton_->setToolTip( tr( "Look for what is repeated in the USB lines "
-                "of the whole log (without AI)" ) );
+                "of the input, or of the whole log if there is none (without AI)" ) );
 
     promptEdit_ = new QPlainTextEdit;
     promptEdit_->setObjectName( "aiPrompt" );
@@ -228,20 +235,22 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     toolLayout->addWidget( modelBox_ );
     toolLayout->addWidget( detectButton_ );
     toolLayout->addWidget( statusLabel_, 1 );
-    toolLayout->addWidget( new QLabel( tr( "Send:" ) ) );
-    toolLayout->addWidget( contextBox_ );
     toolLayout->addWidget( runButton_ );
     toolLayout->addWidget( stopButton_ );
 
     auto splitter = new QSplitter( Qt::Horizontal );
     splitter->setChildrenCollapsible( false );
 
-    auto scenarioLayout = new QHBoxLayout;
-    scenarioLayout->addWidget( new QLabel( tr( "Scenario:" ) ) );
-    scenarioLayout->addWidget( scenarioBox_, 1 );
+    auto taskLayout = new QHBoxLayout;
+    taskLayout->setContentsMargins( 6, 0, 6, 0 );
+    taskLayout->addWidget( new QLabel( tr( "Task:" ) ) );
+    taskLayout->addWidget( taskBox_ );
+    taskLayout->addWidget( new QLabel( tr( "Input:" ) ) );
+    taskLayout->addWidget( inputBox_ );
+    taskLayout->addWidget( new QLabel( tr( "Scenario:" ) ) );
+    taskLayout->addWidget( scenarioBox_, 1 );
     auto promptLayout = new QVBoxLayout;
     promptLayout->setContentsMargins( 0, 0, 0, 0 );
-    promptLayout->addLayout( scenarioLayout );
     promptLayout->addWidget( promptEdit_, 1 );
     auto promptPane = new QWidget;
     promptPane->setLayout( promptLayout );
@@ -265,6 +274,7 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     auto layout = new QVBoxLayout;
     layout->setContentsMargins( 2, 1, 2, 1 );
     layout->addLayout( toolLayout );
+    layout->addLayout( taskLayout );
     layout->addWidget( splitter, 1 );
     setLayout( layout );
 
@@ -277,8 +287,10 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     connect( detectButton_, SIGNAL( clicked() ), this, SLOT( detect() ) );
     connect( runButton_, SIGNAL( clicked() ), this, SLOT( run() ) );
     connect( stopButton_, SIGNAL( clicked() ), this, SLOT( stop() ) );
-    connect( contextBox_, SIGNAL( currentIndexChanged( int ) ),
-            this, SLOT( contextChanged() ) );
+    connect( taskBox_, SIGNAL( currentIndexChanged( int ) ),
+            this, SLOT( taskChanged() ) );
+    connect( inputBox_, SIGNAL( currentIndexChanged( int ) ),
+            this, SLOT( inputChanged() ) );
     connect( scenarioBox_, SIGNAL( activated( int ) ),
             this, SLOT( scenarioChosen( int ) ) );
     connect( diagramButton_, SIGNAL( clicked() ), this, SLOT( showDiagram() ) );
@@ -474,26 +486,53 @@ void AiPanel::run()
     if ( phase_ != Phase::Idle || executable_.isEmpty() )
         return;
 
-    if ( contextBox_->currentData().toInt() == TRACE_BACK ) {
+    if ( task() == Task::TraceBack ) {
         startScenario( QString() );
         return;
     }
     if ( user_prompt.isEmpty() )
         return;
 
-    if ( contextBox_->currentData().toInt() == SCENARIO_ANALYSIS ) {
+    if ( task() == Task::Scenario ) {
         startScenario( user_prompt );
         return;
     }
 
-    const auto context = static_cast<Context>( contextBox_->currentData().toInt() );
-    const QString log_file = getLogFile_();
-    const QString selection =
+    Context context = input();
+    QString log_file = getLogFile_();
+    QString selection =
         ( context == Context::Selection ) ? getSelection_() : QString();
 
     if ( context == Context::Selection && selection.isEmpty() ) {
         statusLabel_->setText( tr( "No text is selected in the log" ) );
         return;
+    }
+
+    QString description;
+    if ( context == Context::Results ) {
+        const Results results = getResults_();
+        if ( !results.error.isEmpty() ) {
+            statusLabel_->setText( results.error );
+            return;
+        }
+        description = " - " + results.description;
+        selection = results.text;
+        if ( selection.length() > AiCli::MAX_SELECTION_LENGTH ) {
+            // Too long for a prompt
+            context = Context::ResultsFile;
+            QFile file;
+            if ( createWorkingDirectory() ) {
+                log_file = QDir( workingDirectory_->path() ).filePath( "search_results.txt" );
+                file.setFileName( log_file );
+            }
+            const QByteArray content = selection.toUtf8();
+            if ( !file.open( QIODevice::WriteOnly ) || file.write( content ) != content.size()
+                    || !file.flush() ) {
+                workingDirectory_.reset();
+                statusLabel_->setText( tr( "Cannot write the search results" ) );
+                return;
+            }
+        }
     }
 
     phase_          = Phase::Question;
@@ -504,7 +543,7 @@ void AiPanel::run()
     appendResult( QString( "[%1 - %2 - %3]\n> %4\n\n" )
             .arg( providerBox_->currentText(),
                 model().isEmpty() ? modelBox_->itemText( 0 ) : model(),
-                contextBox_->currentText(),
+                inputBox_->currentText() + description,
                 QString( user_prompt ).replace( "\n", "\n> " ) ) );
 
     elapsed_.start();
@@ -516,10 +555,16 @@ void AiPanel::run()
             AiCli::buildPrompt( user_prompt, context, log_file, selection ) );
 }
 
-void AiPanel::startProcess( const QStringList& arguments, const QString& prompt )
+bool AiPanel::createWorkingDirectory()
 {
     workingDirectory_.reset( new QTemporaryDir );
-    if ( !workingDirectory_->isValid() ) {
+    return workingDirectory_->isValid();
+}
+
+void AiPanel::startProcess( const QStringList& arguments, const QString& prompt )
+{
+    // (it can already contain the search results)
+    if ( !workingDirectory_ && !createWorkingDirectory() ) {
         endRun( tr( "Cannot create a temporary directory" ) );
         return;
     }
@@ -653,16 +698,62 @@ void AiPanel::loadScenarios()
     scenarioBox_->setCurrentIndex( qMax( 0, scenarioBox_->findText( current ) ) );
 }
 
-void AiPanel::contextChanged()
+AiPanel::Task AiPanel::task() const
+{
+    return static_cast<Task>( taskBox_->currentData().toInt() );
+}
+
+Context AiPanel::input() const
+{
+    return static_cast<Context>( inputBox_->currentData().toInt() );
+}
+
+void AiPanel::taskChanged()
 {
     // The scenario is unknown when it is traced back: a prompt left from a
     // previous run would influence the AI.
-    promptEdit_->setEnabled( contextBox_->currentData().toInt() != TRACE_BACK );
+    promptEdit_->setEnabled( task() != Task::TraceBack );
+
+    // Only a prompt can be used without any log
+    const bool needs_input = task() != Task::Prompt;
+    const int none = inputBox_->findData( static_cast<int>( Context::None ) );
+    const int whole = inputBox_->findData( static_cast<int>( Context::File ) );
+    qobject_cast<QStandardItemModel*>( inputBox_->model() )
+        ->item( none )->setEnabled( !needs_input );
+    if ( needs_input && inputBox_->currentIndex() == none ) {
+        inputBox_->setCurrentIndex( whole );
+        automaticInput_ = true;
+    }
+    else if ( !needs_input && automaticInput_ ) {
+        // Do not send the log if the user did not ask for it
+        inputBox_->setCurrentIndex( none );
+    }
+}
+
+void AiPanel::inputChanged()
+{
+    automaticInput_ = false;
+}
+
+bool AiPanel::readInput()
+{
+    inputLines_ = Lines();
+    restricted_ = ( input() == Context::Selection || input() == Context::Results );
+    if ( !restricted_ )
+        return true;
+
+    inputLines_ = getLines_( input() );
+    if ( !inputLines_.error.isEmpty() ) {
+        statusLabel_->setText( inputLines_.error );
+        return false;
+    }
+    inputLines_.description = inputBox_->currentText() + " - " + inputLines_.description;
+    return true;
 }
 
 void AiPanel::scenarioChosen( int index )
 {
-    contextBox_->setCurrentIndex( contextBox_->findData( SCENARIO_ANALYSIS ) );
+    taskBox_->setCurrentIndex( taskBox_->findData( static_cast<int>( Task::Scenario ) ) );
     if ( index > 0 )
         promptEdit_->setPlainText( scenarioBox_->itemData( index ).toString() );
     else
@@ -677,10 +768,14 @@ void AiPanel::startScenario( const QString& scenario )
         return;
     }
 
+    if ( !readInput() )
+        return;
+
     current_ = std::make_shared<AnalysisReport>();
     current_->scenario = scenario;
+    current_->input = inputLines_.description;
     // (replaced by the title of the sequence later)
-    current_->name = scenario.isEmpty() ? contextBox_->currentText() : ( scenarioBox_->currentIndex() > 0
+    current_->name = scenario.isEmpty() ? taskBox_->currentText() : ( scenarioBox_->currentIndex() > 0
             && scenarioBox_->currentData().toString() == scenario ) ?
         scenarioBox_->currentText() : scenario.simplified().left( 40 );
     current_->logFile = getLogFile_();
@@ -689,7 +784,8 @@ void AiPanel::startScenario( const QString& scenario )
 
     if ( !resultView_->document()->isEmpty() )
         appendResult( "\n\n" );
-    appendResult( QString( "[%1 - %2]\n" ).arg( current_->tool, contextBox_->currentText() )
+    appendResult( QString( "[%1 - %2 - %3]\n" ).arg( current_->tool, taskBox_->currentText(),
+                restricted_ ? inputLines_.description : inputBox_->currentText() )
             + ( scenario.isEmpty() ? QString() :
                 "> " + QString( scenario ).replace( "\n", "\n> " ) + "\n" ) + "\n" );
 
@@ -706,9 +802,13 @@ void AiPanel::findLogRepetitions()
         return;
     }
 
+    if ( !readInput() )
+        return;
+
     if ( !resultView_->document()->isEmpty() )
         appendResult( "\n\n" );
-    appendResult( tr( "[Repetitions]" ) + "\n" );
+    appendResult( ( restricted_ ? tr( "[Repetitions - %1]" ).arg( inputLines_.description ) :
+                tr( "[Repetitions]" ) ) + "\n" );
     startExtraction( log );
 }
 
@@ -755,6 +855,8 @@ void AiPanel::startExtraction( std::shared_ptr<const LogData> log )
     updateState();
 
     extractor_.reset( new UsbLogExtractor( log, getLogFile_() ) );
+    if ( restricted_ )
+        extractor_->setLines( inputLines_.lines );
     connect( extractor_.get(), SIGNAL( progressed( int ) ),
             this, SLOT( extractionProgressed( int ) ) );
     connect( extractor_.get(), SIGNAL( finished() ),
@@ -783,14 +885,27 @@ void AiPanel::extractionFinished()
     const UsbTimeline timeline = extractor_->timeline();
     const int nb_lines = timeline.entries.size();
     if ( nb_lines == 0 ) {
-        appendResult( tr( "[There is no line related to USB in this log]" ) );
+        appendResult( restricted_ ?
+                tr( "[None of these lines is from logcat or the kernel log]" ) :
+                tr( "[There is no line related to USB in this log]" ) );
         endRun( tr( "No USB log" ) );
         return;
     }
 
-    appendResult( tr( "%1 USB lines found" ).arg( nb_lines ) + "\n" );
-    for ( const QString& file : timeline.files.mid( 1 ) )
-        appendResult( tr( "Also using %1" ).arg( file ) + "\n" );
+    if ( restricted_ ) {
+        const int nb_input = static_cast<int>( inputLines_.lines.size() );
+        appendResult( tr( "%1 of the %2 input lines are used" ).arg( nb_lines ).arg( nb_input ) );
+        if ( nb_input > UsbLogExtractor::MAX_KEPT_LINES )
+            appendResult( tr( " (only the ones about USB, as there are too many)" ) );
+        else if ( nb_lines < nb_input )
+            appendResult( tr( " (the others are repeated, or not from logcat or the kernel log)" ) );
+        appendResult( "\n" );
+    }
+    else {
+        appendResult( tr( "%1 USB lines found" ).arg( nb_lines ) + "\n" );
+        for ( const QString& file : timeline.files.mid( 1 ) )
+            appendResult( tr( "Also using %1" ).arg( file ) + "\n" );
+    }
     // (there is only a scenario if the AI is needed)
     if ( !current_ ) {
         showRepetitions( timeline );
@@ -970,8 +1085,11 @@ void AiPanel::analyse( const UsbAnalysis::Occurrence& occurrence )
     const QStringList empty_layers =
         UsbAnalysis::layersWithoutLog( current_->timeline, occurrence );
     if ( !empty_layers.isEmpty() )
-        appendResult( tr( "No log for %1 in this period: the files do not have any "
-                    "line of it, so its lanes are empty" )
+        appendResult( ( restricted_ ?
+                    tr( "No log for %1 in this period: it is not in the input lines, "
+                        "so its lanes are empty" ) :
+                    tr( "No log for %1 in this period: the files do not have any "
+                        "line of it, so its lanes are empty" ) )
                 .arg( empty_layers.join( ", " ) ) + "\n" );
 
     repetitions_ = findRepetitions( current_->timeline, occurrence.first, occurrence.last );
@@ -1040,7 +1158,8 @@ void AiPanel::updateState()
     diagramButton_->setEnabled( report_ != nullptr );
     stepsButton_->setEnabled( report_ != nullptr );
     repetitionsButton_->setEnabled( phase_ == Phase::Idle );
-    contextBox_->setEnabled( phase_ == Phase::Idle );
+    taskBox_->setEnabled( phase_ == Phase::Idle );
+    inputBox_->setEnabled( phase_ == Phase::Idle );
     runButton_->setEnabled( phase_ == Phase::Idle && !executable_.isEmpty() );
     stopButton_->setEnabled( phase_ != Phase::Idle && !stopRequested_ );
 }

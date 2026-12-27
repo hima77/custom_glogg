@@ -21,6 +21,7 @@
 
 #include <functional>
 #include <memory>
+#include <vector>
 
 #include <QElapsedTimer>
 #include <QList>
@@ -73,11 +74,28 @@ class AiPanel : public QWidget
 
   public:
     typedef std::function<QString()> TextProvider;
+    // What is in the search results window
+    struct Results {
+        QString text;           // one line per result
+        QString description;    // for the user
+        QString error;          // why there is nothing to send, if so
+    };
+    typedef std::function<Results()> ResultsProvider;
+    // Part of the log to use for a scenario
+    struct Lines {
+        std::vector<qint64> lines;      // sorted, starts at 0
+        QString description;
+        QString error;
+    };
+    // The argument is Context::Selection or Context::Results
+    typedef std::function<Lines( AiCli::Context )> LinesProvider;
     typedef std::function<std::shared_ptr<const LogData>()> LogProvider;
 
     // The functions passed are called when a prompt is run to get the text
-    // selected in the log, the name of the log file, and the log itself.
+    // selected in the log, the name of the log file, the log itself, the
+    // search results, and the lines selected or found.
     AiPanel( TextProvider selection, TextProvider log_file, LogProvider log,
+            ResultsProvider results, LinesProvider lines,
             QWidget* parent = nullptr );
     ~AiPanel();
 
@@ -107,7 +125,8 @@ class AiPanel : public QWidget
     void runError( QProcess::ProcessError error );
     void updateElapsedTime();
 
-    void contextChanged();
+    void taskChanged();
+    void inputChanged();
     void scenarioChosen( int index );
     void extractionProgressed( int percent );
     void extractionFinished();
@@ -120,6 +139,16 @@ class AiPanel : public QWidget
     // What is being done
     enum class Phase { Idle, Question, Extraction, Search, Choice, Analysis };
 
+    // What to do with the log
+    enum class Task { Prompt, Scenario, TraceBack };
+
+    Task task() const;
+    // Part of the log to use
+    AiCli::Context input() const;
+    // Get the lines to use for something else than a prompt. Returns false if it
+    // is not possible, the user is then informed.
+    bool readInput();
+
     AiCli::Provider provider() const;
     // Empty for the default model
     QString model() const;
@@ -127,6 +156,7 @@ class AiPanel : public QWidget
     void updateState();
     void appendResult( const QString& text );
     void endRun( const QString& status );
+    bool createWorkingDirectory();
     void startProcess( const QStringList& arguments, const QString& prompt );
 
     // Scenario
@@ -147,12 +177,17 @@ class AiPanel : public QWidget
     TextProvider getSelection_;
     TextProvider getLogFile_;
     LogProvider getLog_;
+    ResultsProvider getResults_;
+    LinesProvider getLines_;
 
     QComboBox* providerBox_;
     QComboBox* modelBox_;
     QToolButton* detectButton_;
     QLabel* statusLabel_;
-    QComboBox* contextBox_;
+    QComboBox* taskBox_;
+    QComboBox* inputBox_;
+    // The input has been chosen by us, as the task needs one
+    bool automaticInput_ = false;
     ScenarioBox* scenarioBox_;
     QToolButton* diagramButton_;
     QToolButton* stepsButton_;
@@ -181,6 +216,9 @@ class AiPanel : public QWidget
 
     // Current scenario
     std::unique_ptr<UsbLogExtractor> extractor_;
+    // Only use some lines of the log
+    bool restricted_ = false;
+    Lines inputLines_;
     std::shared_ptr<AnalysisReport> current_;
     QList<UsbAnalysis::Occurrence> occurrences_;
     QString answer_;

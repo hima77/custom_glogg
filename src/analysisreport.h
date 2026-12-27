@@ -28,6 +28,7 @@ struct AnalysisReport {
     QString name;           // short name of the scenario
     QString scenario;       // empty if it was traced back from the log
     QString logFile;
+    QString input;          // part of the log used, empty for all of it
     QString tool;           // AI tool and model
     UsbTimeline timeline;
     UsbAnalysis::Occurrence occurrence;

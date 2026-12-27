@@ -21,6 +21,7 @@
 #ifndef ABSTRACTLOGVIEW_H
 #define ABSTRACTLOGVIEW_H
 
+#include <vector>
 #include <QAbstractScrollArea>
 #include <QBasicTimer>
 
@@ -33,6 +34,9 @@
 #include "overviewwidget.h"
 #include "quickfindmux.h"
 #include "viewtools.h"
+
+#include "keywordhighlighter.h"
+#include "lineclock.h"
 
 class QMenu;
 class QAction;
@@ -166,10 +170,14 @@ class AbstractLogView :
     // Instructs the widget to update it's content geometry,
     // used when the font is changed.
     void updateDisplaySize();
+    // Give a color to each of these keywords
+    void setKeywordHighlighter( const KeywordHighlighter& highlighter );
     // Return the line number of the top line of the view
     int getTopLine() const;
     // Return the text of the current selection.
     QString getSelection() const;
+    // Lines of the file (starting at 0) which are at least partially selected
+    std::vector<qint64> getSelectedFileLines() const;
     // Instructs the widget to select the whole text.
     void selectAll();
 
@@ -197,6 +205,13 @@ class AbstractLogView :
     // Line number to display for line at the given index
     virtual qint64 displayLineNumber( int lineNumber ) const;
     virtual qint64 maxDisplayLineNumber() const;
+    // To add actions to the context menu
+    QMenu* popupMenu() const { return popupMenu_; }
+    QList<int> selectedLines() const { return selection_.getLines(); }
+    // Whether a column with the time of the lines is useful
+    virtual bool hasTimes() const { return false; }
+    // Time to display for the passed line
+    virtual LineTime lineTime( int ) const { return { false, false, 0 }; }
 
     // Get the overview associated with this view, or NULL if there is none
     Overview* getOverview() const { return overview_; }
@@ -271,6 +286,8 @@ class AbstractLogView :
 
     // Configure the setting of whether to show line number margin
     void setLineNumbersVisible( bool lineNumbersVisible );
+    // Set whether to display the time of the lines, if the view knows it
+    void setTimesVisible( bool visible );
 
     // Force the next refresh to fully redraw the view by invalidating the cache.
     // To be used if the data might have changed.
@@ -306,6 +323,7 @@ class AbstractLogView :
 
     // Whether to show line numbers or not
     bool lineNumbersVisible_;
+    bool timesVisible_ = true;
 
     // Pointer to the CrawlerWidget's data set
     const AbstractLogData* logData;
@@ -356,6 +374,7 @@ class AbstractLogView :
 
     // Pointer to the CrawlerWidget's QFP object
     const QuickFindPattern* const quickFindPattern_;
+    KeywordHighlighter keywordHighlighter_;
     // Our own QuickFind object
     QuickFind quickFind_;
 

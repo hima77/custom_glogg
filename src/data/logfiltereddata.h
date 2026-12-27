@@ -30,6 +30,7 @@
 
 #include "abstractlogdata.h"
 #include "logfiltereddataworkerthread.h"
+#include "linetimes.h"
 #include "marks.h"
 
 class LogData;
@@ -61,6 +62,8 @@ class LogFilteredData : public AbstractLogData {
     // Interrupt the running search if one is in progress.
     // Nothing is done if no search is in progress.
     void interruptSearch();
+    // Regular expression of the current search, empty if there is none
+    QString searchPattern() const { return currentRegExp_.pattern(); }
     // Clear the search and the list of results.
     void clearSearch();
     // Returns the line number in the original LogData where the element
@@ -111,6 +114,23 @@ class LogFilteredData : public AbstractLogData {
     enum Visibility { MatchesOnly, MarksOnly, MarksAndMatches };
     void setVisibility( Visibility visibility );
 
+    // Times of the lines, given by the user of this object when they are known. The
+    // lines can be sorted by time, those without a time are then at the end.
+    void setLineTimes( std::shared_ptr<const LineTimes> times );
+    void setSortedByTime( bool sorted );
+    // Time of the line at this index, not valid if it is unknown
+    LineTime getLineTime( int index ) const;
+    // Whether the times have been found
+    bool hasLineTimes() const { return lineTimes_ != nullptr; }
+    // Whether the times of some lines come from the kernel clock
+    bool hasConvertedTimes() const;
+    // All the matches and marks, in the order of the file
+    std::vector<qint64> getAllLines() const;
+    // Same as getMatchingLineNumber() and filteredLineTypeByIndex(), but in the
+    // order of the file
+    LineNumber lineInFileOrder( LineNumber index ) const;
+    FilteredLineType typeInFileOrder( int index ) const;
+
   signals:
     // Sent when the search has progressed, give the number of matches (so far)
     // and the percentage of completion
@@ -154,6 +174,14 @@ class LogFilteredData : public AbstractLogData {
     mutable std::vector<FilteredItem> filteredItemsCache_;
     mutable bool filteredItemsCacheDirty_;
 
+    std::shared_ptr<const LineTimes> lineTimes_;
+    bool sortedByTime_ = false;
+    // Position in the order of the file for each index, and the other way round.
+    // Empty if the order is the one of the file.
+    mutable std::vector<quint32> order_;
+    mutable std::vector<quint32> ranks_;
+    mutable bool orderDirty_ = true;
+
     LogFilteredDataWorkerThread workerThread_;
     Marks marks_;
 
@@ -162,6 +190,9 @@ class LogFilteredData : public AbstractLogData {
     LineNumber findFilteredLine( LineNumber lineNum ) const;
 
     void regenerateFilteredItemsCache() const;
+    void invalidateCaches();
+    void updateOrder() const;
+    qint64 toFileOrder( qint64 index ) const;
 };
 
 // A class representing a Mark or Match.

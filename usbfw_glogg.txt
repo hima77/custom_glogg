@@ -1,0 +1,6 @@
+UsbDeviceManager:<>UsbDeviceManager:
+UsbPortManager:<>UsbPortManager:
+MtpReceiver:<>MtpReceiver:
+
+usb_notify:<>usb_notify:
+msm-dwc3 a600000.<>msm-dwc3 a600000\.

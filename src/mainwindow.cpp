@@ -26,6 +26,7 @@
 
 #include <QAction>
 #include <QDesktopWidget>
+#include <QDockWidget>
 #include <QMenuBar>
 #include <QToolBar>
 #include <QFileInfo>
@@ -46,6 +47,7 @@
 #include "crawlerwidget.h"
 #include "filtersdialog.h"
 #include "optionsdialog.h"
+#include "keywordpanel.h"
 #include "persistentinfo.h"
 #include "menuactiontooltipbehavior.h"
 #include "tabbedcrawlerwidget.h"
@@ -68,6 +70,7 @@ MainWindow::MainWindow( std::unique_ptr<Session> session,
 #endif
 {
     createActions();
+    createKeywordPanel();
     createMenus();
     createToolBars();
     // createStatusBar();
@@ -184,6 +187,7 @@ void MainWindow::reloadGeometry()
 
     session_->storedGeometry( &geometry );
     restoreGeometry( geometry );
+    restoreState( Persistent<Configuration>( "settings" )->mainWindowState() );
 }
 
 void MainWindow::reloadSession()
@@ -314,6 +318,12 @@ void MainWindow::createActions()
     connect( lineNumbersVisibleInMainAction, SIGNAL( toggled( bool ) ),
             this, SLOT( toggleMainLineNumbersVisibility( bool )) );
 
+    timesVisibleInFilteredAction = new QAction( tr( "&Time of kernel lines in filtered view" ), this );
+    timesVisibleInFilteredAction->setCheckable( true );
+    timesVisibleInFilteredAction->setChecked( config->filteredTimesVisible() );
+    connect( timesVisibleInFilteredAction, SIGNAL( toggled( bool ) ),
+            this, SLOT( toggleFilteredTimesVisibility( bool ) ) );
+
     lineNumbersVisibleInFilteredAction =
         new QAction( tr("Line &numbers in filtered view"), this );
     lineNumbersVisibleInFilteredAction->setCheckable( true );
@@ -392,9 +402,11 @@ void MainWindow::createMenus()
     viewMenu = menuBar()->addMenu( tr("&View") );
     viewMenu->addAction( overviewVisibleAction );
     viewMenu->addAction( aiPanelVisibleAction );
+    viewMenu->addAction( keywordDock_->toggleViewAction() );
     viewMenu->addSeparator();
     viewMenu->addAction( lineNumbersVisibleInMainAction );
     viewMenu->addAction( lineNumbersVisibleInFilteredAction );
+    viewMenu->addAction( timesVisibleInFilteredAction );
     viewMenu->addSeparator();
     viewMenu->addAction( followAction );
     viewMenu->addSeparator();
@@ -418,6 +430,46 @@ void MainWindow::createMenus()
     helpMenu->addAction( aboutAction );
 }
 
+void MainWindow::createKeywordPanel()
+{
+    keywordPanel_ = new KeywordPanel;
+    connect( keywordPanel_, SIGNAL( searchRequested( const QString&,
+                    const QList<SearchedKeyword>& ) ),
+            this, SLOT( searchKeywords( const QString&,
+                    const QList<SearchedKeyword>& ) ) );
+    connect( keywordPanel_, SIGNAL( colorChanged( const QString&, const QColor& ) ),
+            this, SLOT( changeKeywordColor( const QString&, const QColor& ) ) );
+    // Come back to the last list used
+    const QString file_name = Persistent<Configuration>( "settings" )->keywordFile();
+    if ( !file_name.isEmpty() )
+        keywordPanel_->loadFile( file_name );
+
+    // (the names are needed to save the state)
+    keywordDock_ = new QDockWidget( tr( "Keywords" ), this );
+    keywordDock_->setObjectName( "keywordDock" );
+    keywordDock_->setFeatures( QDockWidget::DockWidgetClosable );
+    keywordDock_->setAllowedAreas( Qt::RightDockWidgetArea );
+    keywordDock_->setWidget( keywordPanel_ );
+    keywordDock_->toggleViewAction()->setText( tr( "&Keywords" ) );
+    addDockWidget( Qt::RightDockWidgetArea, keywordDock_ );
+}
+
+void MainWindow::searchKeywords( const QString& pattern,
+        const QList<SearchedKeyword>& keywords )
+{
+    if ( auto current = currentCrawlerWidget() )
+        current->searchKeywords( pattern, keywords );
+    else
+        keywordPanel_->showError( tr( "No log is open" ) );
+}
+
+void MainWindow::changeKeywordColor( const QString& pattern, const QColor& color )
+{
+    for ( int i = 0; i < mainTabWidget_.count(); ++i )
+        if ( auto crawler = dynamic_cast<CrawlerWidget*>( mainTabWidget_.widget( i ) ) )
+            crawler->changeKeywordColor( pattern, color );
+}
+
 void MainWindow::createToolBars()
 {
     infoLine = new InfoLine();
@@ -431,6 +483,7 @@ void MainWindow::createToolBars()
             lineNbField->fontMetrics().size( 0, "Line 0000000") );
 
     toolBar = addToolBar( tr("&Toolbar") );
+    toolBar->setObjectName( "toolBar" );
     toolBar->setIconSize( QSize( 14, 14 ) );
     toolBar->setMovable( false );
     toolBar->addAction( openAction );
@@ -595,6 +648,12 @@ void MainWindow::toggleMainLineNumbersVisibility( bool isVisible )
     std::shared_ptr<Configuration> config =
         Persistent<Configuration>( "settings" );
     config->setMainLineNumbersVisible( isVisible );
+    emit optionsChanged();
+}
+
+void MainWindow::toggleFilteredTimesVisibility( bool isVisible )
+{
+    Persistent<Configuration>( "settings" )->setFilteredTimesVisible( isVisible );
     emit optionsChanged();
 }
 
@@ -791,6 +850,11 @@ void MainWindow::newVersionNotification( const QString& new_version )
 // Closes the application
 void MainWindow::closeEvent( QCloseEvent *event )
 {
+    if ( !keywordPanel_->confirmClose() ) {
+        event->ignore();
+        return;
+    }
+
     writeSettings();
     event->accept();
 }
@@ -1006,6 +1070,7 @@ void MainWindow::writeSettings()
     session_->save( widget_list, saveGeometry() );
 
     // User settings
+    Persistent<Configuration>( "settings" )->setMainWindowState( saveState() );
     GetPersistentInfo().save( QString( "settings" ) );
 }
 

@@ -23,6 +23,12 @@
 
 #include <cassert>
 
+#include <QAction>
+#include <QMenu>
+#include <QMessageBox>
+
+#include "timediffdialog.h"
+
 #include "filteredview.h"
 
 FilteredView::FilteredView( LogFilteredData* newLogData,
@@ -31,6 +37,45 @@ FilteredView::FilteredView( LogFilteredData* newLogData,
 {
     // We keep a copy of the filtered data for fast lookup of the line type
     logFilteredData_ = newLogData;
+
+    QAction* diff_action = new QAction( tr( "&Diff time" ), this );
+    diff_action->setObjectName( "diffTime" );
+    diff_action->setStatusTip( tr( "Show the time between the selected lines" ) );
+    connect( diff_action, &QAction::triggered, this, [this] { showTimeDiff(); } );
+    popupMenu()->addSeparator();
+    popupMenu()->addAction( diff_action );
+    connect( popupMenu(), &QMenu::aboutToShow, this, [this, diff_action] {
+        diff_action->setEnabled( selectedLines().size() > 1 );
+    } );
+}
+
+void FilteredView::showTimeDiff()
+{
+    if ( !logFilteredData_->hasLineTimes() ) {
+        QMessageBox::information( this, tr( "Diff time" ),
+                tr( "The times of the lines are not known yet. Try again in a few seconds." ) );
+        return;
+    }
+
+    const QList<int> lines = selectedLines();
+    QList<LineTime> times;
+    for ( int line : lines )
+        times << logFilteredData_->getLineTime( line );
+
+    const TimeDiff diff( times );
+    if ( diff.rows().size() < 2 ) {
+        QMessageBox::information( this, tr( "Diff time" ),
+                tr( "At least two of the selected lines must have a known time." ) );
+        return;
+    }
+
+    // Not modal, to be able to look at the log
+    auto dialog = new TimeDiffDialog( diff, [this, lines]( int index ) {
+        return TimeDiffDialog::Line{ displayLineNumber( lines[index] ),
+            logFilteredData_->getExpandedLineString( lines[index] ) };
+    }, this );
+    dialog->setAttribute( Qt::WA_DeleteOnClose );
+    dialog->show();
 }
 
 void FilteredView::setVisibility( Visibility visi )
@@ -76,6 +121,16 @@ qint64 FilteredView::displayLineNumber( int lineNumber ) const
 qint64 FilteredView::maxDisplayLineNumber() const
 {
     return logFilteredData_->getNbTotalLines();
+}
+
+bool FilteredView::hasTimes() const
+{
+    return logFilteredData_->hasConvertedTimes();
+}
+
+LineTime FilteredView::lineTime( int lineNumber ) const
+{
+    return logFilteredData_->getLineTime( lineNumber );
 }
 
 void FilteredView::keyPressEvent( QKeyEvent* keyEvent )

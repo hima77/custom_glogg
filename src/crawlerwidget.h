@@ -32,6 +32,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 
+#include "aipanel.h"
 #include "logmainview.h"
 #include "filteredview.h"
 #include "data/logdata.h"
@@ -41,7 +42,7 @@
 #include "overview.h"
 #include "loadingstatus.h"
 
-class AiPanel;
+class LineTimesThread;
 class InfoLine;
 class QuickFindPattern;
 class SavedSearches;
@@ -89,6 +90,12 @@ class CrawlerWidget : public QSplitter,
     void reload();
     // Set the encoding
     void setEncoding( Encoding encoding );
+    // Put this regular expression in the search line and search it. The keywords
+    // it is made of are coloured in the results.
+    void searchKeywords( const QString& pattern,
+            const QList<SearchedKeyword>& keywords );
+    // Change the color of this keyword in the results, if it is searched
+    void changeKeywordColor( const QString& pattern, const QColor& color );
 
   protected:
     // Implementation of the ViewInterface functions
@@ -137,6 +144,9 @@ class CrawlerWidget : public QSplitter,
     void dataStatusChanged( DataStatus status );
 
   private slots:
+    // The times of the lines have been found
+    void lineTimesFound();
+    void sortByTimeChanged( bool sorted );
     // Instructs the widget to start a search using the current search line.
     void startNewSearch();
     // Stop the currently ongoing search (if one exists)
@@ -269,7 +279,34 @@ class CrawlerWidget : public QSplitter,
 
     LogData*        logData_;
     // Same, to share it with a thread
+    // Last text searched by searchKeywords(): it is a regular expression, even if
+    // the user has chosen to search fixed strings.
+    QString     searchedRegexp_;
+    QList<SearchedKeyword> searchedKeywords_;
+    // The one used by the filtered view
+    KeywordHighlighter keywordHighlighter_;
+
     std::weak_ptr<const LogData> sharedLogData_;
+
+    // Content of the filtered view, to send it to the AI
+    AiPanel::Results resultsForAi() const;
+    // Lines displayed in the filtered view, for the same purpose
+    AiPanel::Lines resultLinesForAi() const;
+    // Fill the description and the error
+    template <typename T> void describeResults( T* results, qint64 max_lines ) const;
+    // Find the time of the lines displayed in the filtered view
+    void findLineTimes();
+    // Forget them, as the file has changed
+    void resetLineTimes();
+    // Display the current line in the filtered view
+    void restoreFilteredSelection();
+
+    LineTimesThread* lineTimesThread_;
+    // To do again once the thread is finished
+    bool lineTimesPending_ = false;
+    bool lineTimesReset_ = false;
+    bool lineTimesNewSearch_ = false;
+    QCheckBox* sortByTimeCheck;
     LogFilteredData* logFilteredData_;
 
     qint64          logFileSize_;

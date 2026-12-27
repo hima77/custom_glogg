@@ -54,12 +54,13 @@ class Selection
     Selection();
 
     // Clear the selection
-    void clear() { selectedPartial_.line = -1; selectedLine_ = -1; };
+    void clear()
+      { selectedPartial_.line = -1; selectedLine_ = -1; selectedRange_.startLine = -1;
+        selectedLines_.clear(); };
 
     // Select one line
     void selectLine( int line )
-      { selectedPartial_.line = -1; selectedRange_.startLine = -1;
-        selectedLine_ = line; };
+      { clear(); selectedLine_ = line; };
     // Select a portion of line (both start and end included)
     void selectPortion( int line, int start_column, int end_column );
     void selectPortion( Portion selection )
@@ -71,6 +72,10 @@ class Selection
     // Select a range from the previously selected line or beginning
     // of range (shift+click behaviour)
     void selectRangeFromPrevious( int line );
+
+    // Add the line to the selected ones, or remove it if it is already selected
+    // (ctrl+click behaviour)
+    void toggleLine( int line );
 
     // Crop selection so that in fit in the range ending with the line passed.
     void crop( int last_line );
@@ -127,6 +132,10 @@ class Selection
     };
     struct SelectedPartial selectedPartial_;
     struct SelectedRange selectedRange_;
+    // Separate lines, sorted. Empty for the other types of selection.
+    QList<int> selectedLines_;
+    // The last one selected or unselected, used for shift+click
+    int lastToggledLine_ = 0;
 };
 
 #endif
