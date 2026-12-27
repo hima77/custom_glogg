@@ -38,7 +38,7 @@ class KeywordPanel : public QWidget
 
   public:
     // Each keyword makes the search slower
-    static const int MAX_CHECKED = 5;
+    static const int MAX_CHECKED = 20;
 
     explicit KeywordPanel( QWidget* parent = nullptr );
 
@@ -48,6 +48,10 @@ class KeywordPanel : public QWidget
 
     // Return false, and leave the list as it is, if the file cannot be read.
     bool loadFile( const QString& file_name );
+
+    // Add these keywords at the end and select them, except those already in the list.
+    // The file is not saved. Return the number of keywords added.
+    int addKeywords( const QList<Keyword>& keywords );
 
   public slots:
     void showMessage( const QString& message );

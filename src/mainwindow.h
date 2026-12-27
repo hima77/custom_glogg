@@ -162,6 +162,7 @@ class MainWindow : public QMainWindow
     void updateRecentFileActions();
     QString strippedName( const QString& fullFileName ) const;
     CrawlerWidget* currentCrawlerWidget() const;
+    CrawlerWidget* createCrawlerWidget();
     void displayQuickFindBar( QuickFindMux::QFDirection direction );
     void updateMenuBarFromDocument( const CrawlerWidget* crawler );
     void updateInfoLine();

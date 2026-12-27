@@ -38,6 +38,7 @@
 #include <QSplitter>
 #include <QStandardItemModel>
 #include <QTextCodec>
+#include <QRegularExpression>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
@@ -47,6 +48,7 @@
 #include <unistd.h>
 #endif
 
+#include "keywordsuggestion.h"
 #include "log.h"
 
 #include "analysisreport.h"
@@ -172,6 +174,8 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     taskBox_->addItem( tr( "Scenario analysis (USB)" ), static_cast<int>( Task::Scenario ) );
     taskBox_->addItem( QString::fromUtf8( "로그에서 시퀀스 역추적" ),
             static_cast<int>( Task::TraceBack ) );
+    taskBox_->addItem( QString::fromUtf8( "시나리오에 대한 추천 키워드 생성" ),
+            static_cast<int>( Task::Keywords ) );
     taskBox_->setToolTip( tr( "What to ask the AI" ) );
 
     inputBox_ = new QComboBox;
@@ -210,8 +214,14 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     repetitionsButton_ = new QToolButton;
     repetitionsButton_->setObjectName( "aiRepetitions" );
     repetitionsButton_->setText( tr( "Repetitions" ) );
-    repetitionsButton_->setToolTip( tr( "Look for what is repeated in the USB lines "
-                "of the input, or of the whole log if there is none (without AI)" ) );
+    repetitionsButton_->setToolTip( tr( "Look for what is repeated in the lines about this "
+                "topic of the input, or of the whole log if there is none (without AI)" ) );
+    topicBox_ = new ScenarioBox( [this]() { loadTopics(); } );
+    topicBox_->setObjectName( "aiTopic" );
+    topicBox_->setSizeAdjustPolicy( QComboBox::AdjustToContents );
+    topicBox_->setToolTip( tr( "What the repetitions are about, read from %1" )
+            .arg( RepetitionTopics::fileName() ) );
+    loadTopics();
 
     promptEdit_ = new QPlainTextEdit;
     promptEdit_->setObjectName( "aiPrompt" );
@@ -260,6 +270,7 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     buttonLayout->addWidget( diagramButton_ );
     buttonLayout->addWidget( stepsButton_ );
     buttonLayout->addWidget( repetitionsButton_ );
+    buttonLayout->addWidget( topicBox_ );
     buttonLayout->addStretch( 1 );
     auto resultLayout = new QVBoxLayout;
     resultLayout->setContentsMargins( 0, 0, 0, 0 );
@@ -490,8 +501,11 @@ void AiPanel::run()
         startScenario( QString() );
         return;
     }
-    if ( user_prompt.isEmpty() )
+    if ( user_prompt.isEmpty() ) {
+        if ( task() != Task::Prompt )
+            statusLabel_->setText( tr( "Write or choose a scenario first" ) );
         return;
+    }
 
     if ( task() == Task::Scenario ) {
         startScenario( user_prompt );
@@ -535,7 +549,8 @@ void AiPanel::run()
         }
     }
 
-    phase_          = Phase::Question;
+    const bool keywords = ( task() == Task::Keywords );
+    phase_          = keywords ? Phase::Keywords : Phase::Question;
     stopRequested_  = false;
 
     if ( !resultView_->document()->isEmpty() )
@@ -543,7 +558,8 @@ void AiPanel::run()
     appendResult( QString( "[%1 - %2 - %3]\n> %4\n\n" )
             .arg( providerBox_->currentText(),
                 model().isEmpty() ? modelBox_->itemText( 0 ) : model(),
-                inputBox_->currentText() + description,
+                ( keywords ? taskBox_->currentText() + " - " : QString() )
+                    + inputBox_->currentText() + description,
                 QString( user_prompt ).replace( "\n", "\n> " ) ) );
 
     elapsed_.start();
@@ -551,8 +567,44 @@ void AiPanel::run()
     updateElapsedTime();
     updateState();
 
+    if ( keywords ) {
+        keywordRequest_ = { user_prompt, context, log_file, selection };
+        retried_ = false;
+        askKeywords();
+        return;
+    }
     startProcess( AiCli::runArguments( provider(), model(), context, log_file ),
             AiCli::buildPrompt( user_prompt, context, log_file, selection ) );
+}
+
+void AiPanel::askKeywords( const QString& previous_error )
+{
+    const KeywordRequest& request = keywordRequest_;
+    answer_.clear();
+    startProcess( AiCli::runArguments( provider(), model(), request.context, request.logFile ),
+            AiCli::buildPrompt( KeywordSuggestion::prompt( request.scenario,
+                    request.context != Context::None, previous_error ),
+                request.context, request.logFile, request.selection ) );
+}
+
+void AiPanel::keywordsReceived()
+{
+    QList<Keyword> keywords;
+    int nb_rejected = 0;
+    QString error;
+    if ( !KeywordSuggestion::parse( answer_, &keywords, &nb_rejected, &error ) ) {
+        retry( error );
+        return;
+    }
+
+    for ( const Keyword& keyword : keywords )
+        appendResult( keyword.comment + "<>" + keyword.pattern + "\n" );
+    if ( nb_rejected > 0 )
+        appendResult( tr( "[%1 keywords ignored: not valid, or matching every line]" )
+                .arg( nb_rejected ) + "\n" );
+    emit keywordsSuggested( keywords );
+    endRun( tr( "%1 keywords suggested in %2 s" ).arg( keywords.size() )
+            .arg( elapsed_.elapsed() / 1000 ) );
 }
 
 bool AiPanel::createWorkingDirectory()
@@ -609,7 +661,7 @@ void AiPanel::readOutput()
     const QString text = decoder_->toUnicode( runProcess_.readAllStandardOutput() );
     if ( !text.isEmpty() ) {
         outputReceived_ = true;
-        // The answers for a scenario are not for the user
+        // The other answers are not for the user
         if ( phase_ == Phase::Question )
             appendResult( text );
         else
@@ -653,10 +705,13 @@ void AiPanel::runError( QProcess::ProcessError error )
 
 void AiPanel::endRun( const QString& status )
 {
+    // (can be large)
+    keywordRequest_ = KeywordRequest();
     phase_ = Phase::Idle;
     elapsedTimer_.stop();
     workingDirectory_.reset();
     current_.reset();
+    repetitionReport_.reset();
     answer_.clear();
     statusLabel_->setText( status );
     updateState();
@@ -673,6 +728,9 @@ void AiPanel::updateElapsedTime()
             break;
         case Phase::Analysis:
             statusLabel_->setText( tr( "3/3 Analysing the sequence... %1 s" ).arg( seconds ) );
+            break;
+        case Phase::Keywords:
+            statusLabel_->setText( tr( "Looking for keywords... %1 s" ).arg( seconds ) );
             break;
         case Phase::Question:
             statusLabel_->setText( tr( "Running... %1 s" ).arg( seconds ) );
@@ -698,6 +756,25 @@ void AiPanel::loadScenarios()
     scenarioBox_->setCurrentIndex( qMax( 0, scenarioBox_->findText( current ) ) );
 }
 
+void AiPanel::loadTopics()
+{
+    const QString current = topicBox_->currentText();
+
+    QSignalBlocker blocker( topicBox_ );
+    topicBox_->clear();
+    topics_ = RepetitionTopics::load();
+    for ( const RepetitionTopic& topic : topics_ ) {
+        topicBox_->addItem( topic.name );
+        if ( !topic.error.isEmpty() ) {
+            const int index = topicBox_->count() - 1;
+            topicBox_->setItemData( index, topic.error, Qt::ToolTipRole );
+            qobject_cast<QStandardItemModel*>( topicBox_->model() )
+                ->item( index )->setEnabled( false );
+        }
+    }
+    topicBox_->setCurrentIndex( qMax( 0, topicBox_->findText( current ) ) );
+}
+
 AiPanel::Task AiPanel::task() const
 {
     return static_cast<Task>( taskBox_->currentData().toInt() );
@@ -714,8 +791,8 @@ void AiPanel::taskChanged()
     // previous run would influence the AI.
     promptEdit_->setEnabled( task() != Task::TraceBack );
 
-    // Only a prompt can be used without any log
-    const bool needs_input = task() != Task::Prompt;
+    // A prompt can be used without any log. For keywords, the AI then uses what it knows.
+    const bool needs_input = task() != Task::Prompt && task() != Task::Keywords;
     const int none = inputBox_->findData( static_cast<int>( Context::None ) );
     const int whole = inputBox_->findData( static_cast<int>( Context::File ) );
     qobject_cast<QStandardItemModel*>( inputBox_->model() )
@@ -753,7 +830,9 @@ bool AiPanel::readInput()
 
 void AiPanel::scenarioChosen( int index )
 {
-    taskBox_->setCurrentIndex( taskBox_->findData( static_cast<int>( Task::Scenario ) ) );
+    // (the scenarios are also used for the keywords)
+    if ( task() != Task::Keywords )
+        taskBox_->setCurrentIndex( taskBox_->findData( static_cast<int>( Task::Scenario ) ) );
     if ( index > 0 )
         promptEdit_->setPlainText( scenarioBox_->itemData( index ).toString() );
     else
@@ -802,29 +881,29 @@ void AiPanel::findLogRepetitions()
         return;
     }
 
+    const RepetitionTopic topic = topics_.value( topicBox_->currentIndex() );
+    if ( !topic.error.isEmpty() ) {
+        statusLabel_->setText( tr( "Error in the regular expression of %1: %2" )
+                .arg( topic.name, topic.error ) );
+        return;
+    }
     if ( !readInput() )
         return;
 
     if ( !resultView_->document()->isEmpty() )
         appendResult( "\n\n" );
-    appendResult( ( restricted_ ? tr( "[Repetitions - %1]" ).arg( inputLines_.description ) :
-                tr( "[Repetitions]" ) ) + "\n" );
+    appendResult( "[" + tr( "Repetitions" ) + " - " + topic.name
+            + ( restricted_ ? " - " + inputLines_.description : QString() ) + "]\n" );
+    repetitionReport_ = std::make_shared<RepetitionReport>();
+    repetitionReport_->topic = topic;
+    repetitionReport_->input = inputLines_.description;
     startExtraction( log );
 }
 
-void AiPanel::showRepetitions( const UsbTimeline& timeline )
+void AiPanel::showRepetitions()
 {
-    RepetitionReport report;
-    report.timeline = timeline;
-    for ( const Repetition& repetition :
-            findRepetitions( timeline, 0, timeline.entries.size() - 1 ) )
-        report.repetitions.prepend( repetition );
-    // (what has no wall clock time is older)
-    std::stable_sort( report.repetitions.begin(), report.repetitions.end(),
-            [&timeline]( const Repetition& a, const Repetition& b ) {
-                return timeline.entries[a.first()].clockGroup()
-                    < timeline.entries[b.first()].clockGroup(); } );
-
+    const std::shared_ptr<RepetitionReport> current = repetitionReport_;
+    const RepetitionReport& report = *current;
     if ( report.repetitions.isEmpty() ) {
         appendResult( tr( "No repetition found" ) );
         endRun( tr( "No repetition found" ) );
@@ -833,12 +912,17 @@ void AiPanel::showRepetitions( const UsbTimeline& timeline )
 
     QString error;
     const QString directory = report.save( &error );
-    appendResult( tr( "%1 repetitions found" ).arg( report.repetitions.size() ) + "\n"
+    appendResult( tr( "%1 repetitions found" ).arg( report.repetitions.size() )
+            + ( report.groups.isEmpty() ? QString() :
+                tr( ", %1 groups of several modules" ).arg( report.groups.size() ) )
+            + ( report.nbOmitted == 0 ? QString() :
+                tr( " (%1 others with less lines are not displayed)" ).arg( report.nbOmitted ) ) + "\n"
             + ( directory.isEmpty() ? tr( "[Not saved: %1]" ).arg( error ) :
                 tr( "Saved in %1" ).arg( directory ) ) );
     endRun( tr( "%1 repetitions found" ).arg( report.repetitions.size() ) );
 
     auto window = new RepetitionWindow( report, directory, this );
+    connect( window, &RepetitionWindow::sectionsRequested, this, &AiPanel::sectionsRequested );
     connect( window, SIGNAL( lineRequested( qint64 ) ),
             this, SIGNAL( lineRequested( qint64 ) ) );
     window->show();
@@ -857,6 +941,14 @@ void AiPanel::startExtraction( std::shared_ptr<const LogData> log )
     extractor_.reset( new UsbLogExtractor( log, getLogFile_() ) );
     if ( restricted_ )
         extractor_->setLines( inputLines_.lines );
+    if ( const auto report = repetitionReport_ ) {
+        if ( report->topic.kind != RepetitionTopic::Usb )
+            extractor_->setTopic( QRegularExpression( report->topic.pattern,
+                        QRegularExpression::CaseInsensitiveOption ) );
+        // (it can take a few seconds for a large log)
+        extractor_->setNextStep( [report]( const UsbTimeline& timeline ) {
+            report->find( timeline ); } );
+    }
     connect( extractor_.get(), SIGNAL( progressed( int ) ),
             this, SLOT( extractionProgressed( int ) ) );
     connect( extractor_.get(), SIGNAL( finished() ),
@@ -866,7 +958,10 @@ void AiPanel::startExtraction( std::shared_ptr<const LogData> log )
 
 void AiPanel::extractionProgressed( int percent )
 {
-    if ( phase_ == Phase::Extraction )
+    if ( phase_ == Phase::Extraction && repetitionReport_ )
+        statusLabel_->setText( percent < 100 ? tr( "Reading the log... %1%" ).arg( percent ) :
+                tr( "Looking for repetitions..." ) );
+    else if ( phase_ == Phase::Extraction )
         statusLabel_->setText( ( current_ ? tr( "1/3 Extracting the USB log... %1%" ) :
                     tr( "Extracting the USB log... %1%" ) ).arg( percent ) );
 }
@@ -884,31 +979,41 @@ void AiPanel::extractionFinished()
 
     const UsbTimeline timeline = extractor_->timeline();
     const int nb_lines = timeline.entries.size();
+    // (empty for all the lines)
+    const QString topic = !repetitionReport_ ? QString( "USB" ) :
+        repetitionReport_->topic.kind == RepetitionTopic::All ? QString() :
+        repetitionReport_->topic.name;
     if ( nb_lines == 0 ) {
-        appendResult( restricted_ ?
+        appendResult( restricted_ && repetitionReport_
+                && repetitionReport_->topic.kind == RepetitionTopic::Custom ?
+                tr( "[None of these lines is about %1]" ).arg( topic ) : restricted_ ?
                 tr( "[None of these lines is from logcat or the kernel log]" ) :
-                tr( "[There is no line related to USB in this log]" ) );
-        endRun( tr( "No USB log" ) );
+                tr( "[There is no line related to %1 in this log]" ).arg( topic ) );
+        endRun( tr( "No %1 log" ).arg( topic ).simplified() );
         return;
     }
 
     if ( restricted_ ) {
-        const int nb_input = static_cast<int>( inputLines_.lines.size() );
+        const int nb_input = inputLines_.lines.size();
         appendResult( tr( "%1 of the %2 input lines are used" ).arg( nb_lines ).arg( nb_input ) );
-        if ( nb_input > UsbLogExtractor::MAX_KEPT_LINES )
+        if ( repetitionReport_ && repetitionReport_->topic.kind == RepetitionTopic::Custom )
+            appendResult( tr( " (the others are not about %1, repeated, or not from logcat or "
+                        "the kernel log)" ).arg( topic ) );
+        else if ( nb_input > UsbLogExtractor::MAX_KEPT_LINES
+                && !( repetitionReport_ && repetitionReport_->topic.kind == RepetitionTopic::All ) )
             appendResult( tr( " (only the ones about USB, as there are too many)" ) );
         else if ( nb_lines < nb_input )
             appendResult( tr( " (the others are repeated, or not from logcat or the kernel log)" ) );
         appendResult( "\n" );
     }
     else {
-        appendResult( tr( "%1 USB lines found" ).arg( nb_lines ) + "\n" );
+        appendResult( tr( "%1 %2 lines found" ).arg( nb_lines ).arg( topic ).simplified() + "\n" );
         for ( const QString& file : timeline.files.mid( 1 ) )
             appendResult( tr( "Also using %1" ).arg( file ) + "\n" );
     }
     // (there is only a scenario if the AI is needed)
     if ( !current_ ) {
-        showRepetitions( timeline );
+        showRepetitions();
         return;
     }
 
@@ -943,8 +1048,38 @@ void AiPanel::askScenario( const QString& previous_error )
             prompt );
 }
 
+void AiPanel::retry( const QString& error )
+{
+    LOG(logWARNING) << "AiPanel: unusable answer: " << error.toStdString();
+    if ( retried_ ) {
+        appendResult( tr( "[The answer of the AI cannot be used: %1]" ).arg( error )
+                + "\n" + lastLines( answer_, 20 ) );
+        endRun( tr( "Failed" ) );
+        return;
+    }
+    retried_ = true;
+    // (not from the slot called by the process which has just finished)
+    QTimer::singleShot( 0, this, [this, error]() {
+        if ( stopRequested_ ) {
+            appendResult( tr( "[Stopped]" ) );
+            endRun( tr( "Stopped" ) );
+        }
+        else if ( phase_ == Phase::Keywords ) {
+            askKeywords( error );
+        }
+        else {
+            askScenario( error );
+        }
+    } );
+}
+
 void AiPanel::answerReceived()
 {
+    if ( phase_ == Phase::Keywords ) {
+        keywordsReceived();
+        return;
+    }
+
     QString error;
     QList<UsbAnalysis::Occurrence> occurrences;
     UsbAnalysis::Result result;
@@ -962,24 +1097,7 @@ void AiPanel::answerReceived()
     }
 
     if ( !valid ) {
-        LOG(logWARNING) << "AiPanel: unusable answer: " << error.toStdString();
-        if ( retried_ ) {
-            appendResult( tr( "[The answer of the AI cannot be used: %1]" ).arg( error )
-                    + "\n" + lastLines( answer_, 20 ) );
-            endRun( tr( "Failed" ) );
-            return;
-        }
-        retried_ = true;
-        // (not from the slot called by the process which has just finished)
-        QTimer::singleShot( 0, this, [this, error]() {
-            if ( stopRequested_ ) {
-                appendResult( tr( "[Stopped]" ) );
-                endRun( tr( "Stopped" ) );
-            }
-            else {
-                askScenario( error );
-            }
-        } );
+        retry( error );
         return;
     }
 
@@ -1158,6 +1276,7 @@ void AiPanel::updateState()
     diagramButton_->setEnabled( report_ != nullptr );
     stepsButton_->setEnabled( report_ != nullptr );
     repetitionsButton_->setEnabled( phase_ == Phase::Idle );
+    topicBox_->setEnabled( phase_ == Phase::Idle );
     taskBox_->setEnabled( phase_ == Phase::Idle );
     inputBox_->setEnabled( phase_ == Phase::Idle );
     runButton_->setEnabled( phase_ == Phase::Idle && !executable_.isEmpty() );

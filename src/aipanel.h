@@ -32,6 +32,9 @@
 #include <QWidget>
 
 #include "aicli.h"
+#include "keywordlist.h"
+#include "logsection.h"
+#include "repetitiontopic.h"
 #include "usbanalysis.h"
 
 class QComboBox;
@@ -41,6 +44,7 @@ class QToolButton;
 class LogData;
 class ScenarioBox;
 struct AnalysisReport;
+struct RepetitionReport;
 
 // Process run in its own process group (on Unix), so that it can be stopped
 // with all its children: the tools are often wrappers around other processes.
@@ -83,7 +87,7 @@ class AiPanel : public QWidget
     typedef std::function<Results()> ResultsProvider;
     // Part of the log to use for a scenario
     struct Lines {
-        std::vector<qint64> lines;      // sorted, starts at 0
+        ChosenLines lines;
         QString description;
         QString error;
     };
@@ -106,6 +110,10 @@ class AiPanel : public QWidget
   signals:
     // The user wants to see this line of the log
     void lineRequested( qint64 line );
+    // The user wants to see these sections in the search results
+    void sectionsRequested( const QList<LogSection>& sections, bool keep_results );
+    // The AI suggests these keywords to look for a scenario
+    void keywordsSuggested( const QList<Keyword>& keywords );
 
   protected:
     void showEvent( QShowEvent* event ) override;
@@ -137,10 +145,10 @@ class AiPanel : public QWidget
 
   private:
     // What is being done
-    enum class Phase { Idle, Question, Extraction, Search, Choice, Analysis };
+    enum class Phase { Idle, Question, Keywords, Extraction, Search, Choice, Analysis };
 
     // What to do with the log
-    enum class Task { Prompt, Scenario, TraceBack };
+    enum class Task { Prompt, Scenario, TraceBack, Keywords };
 
     Task task() const;
     // Part of the log to use
@@ -159,13 +167,20 @@ class AiPanel : public QWidget
     bool createWorkingDirectory();
     void startProcess( const QStringList& arguments, const QString& prompt );
 
+    // Ask for the keywords, with what was wrong the first time
+    void askKeywords( const QString& previous_error = QString() );
+    void keywordsReceived();
+    // The answer cannot be used: ask again, once
+    void retry( const QString& error );
+
     // Scenario
     void loadScenarios();
     // The scenario is empty to trace it back from the log
     void startScenario( const QString& scenario );
+    void loadTopics();
     // Read the log, for a scenario or for the repetitions
     void startExtraction( std::shared_ptr<const LogData> log );
-    void showRepetitions( const UsbTimeline& timeline );
+    void showRepetitions();
     // Ask the AI for the current phase, with what was wrong the first time
     void askScenario( const QString& previous_error = QString() );
     void answerReceived();
@@ -192,6 +207,9 @@ class AiPanel : public QWidget
     QToolButton* diagramButton_;
     QToolButton* stepsButton_;
     QToolButton* repetitionsButton_;
+    // What the repetitions are about
+    ScenarioBox* topicBox_;
+    QList<RepetitionTopic> topics_;
     QToolButton* runButton_;
     QToolButton* stopButton_;
     QPlainTextEdit* promptEdit_;
@@ -213,6 +231,18 @@ class AiPanel : public QWidget
     std::unique_ptr<QTemporaryDir> workingDirectory_;
     QElapsedTimer elapsed_;
     QTimer elapsedTimer_;
+
+    // Current search of repetitions, null if there is none. It is filled by the thread.
+    std::shared_ptr<RepetitionReport> repetitionReport_;
+
+    // Current request of keywords
+    struct KeywordRequest {
+        QString scenario;
+        AiCli::Context context;
+        QString logFile;
+        QString selection;
+    };
+    KeywordRequest keywordRequest_;
 
     // Current scenario
     std::unique_ptr<UsbLogExtractor> extractor_;

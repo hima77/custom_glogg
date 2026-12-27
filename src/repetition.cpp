@@ -19,9 +19,11 @@
 #include "repetition.h"
 
 #include <algorithm>
+#include <numeric>
 
 #include <QHash>
 #include <QRegularExpression>
+#include <QSet>
 #include <QVector>
 
 namespace {
@@ -36,6 +38,15 @@ namespace {
     const double MAX_GAP = 5 * 60 * 1000;
     const double MAX_CONNECTION_GAP = 60 * 1000;
 
+    // To group the repetitions of several modules
+    // Part of the cycles which must match
+    const double MIN_MATCHING = 0.8;
+    // Shorter cycles are too close to know which ones are related (ms)
+    const double MIN_GROUP_PERIOD = 100;
+    // Delay between two modules, and how much it can change (ms)
+    const double MAX_MODULE_DELAY = 5000;
+    const double MAX_DELAY_CHANGE = 1000;
+
     void computeIntervals( const UsbTimeline& timeline, Repetition* repetition )
     {
         const auto time = [&]( int cycle ) {
@@ -49,6 +60,48 @@ namespace {
             repetition->min = qMin( repetition->min, time( i ) - time( i - 1 ) );
             repetition->max = qMax( repetition->max, time( i ) - time( i - 1 ) );
         }
+    }
+
+    // For each cycle of a, the one of b which happens with it, or -1. Empty if these
+    // repetitions are not related.
+    QVector<int> matchCycles( const UsbTimeline& timeline, const Repetition& a,
+            const Repetition& b )
+    {
+        const double needed = MIN_MATCHING * qMax( a.count(), b.count() );
+        const auto start = [&timeline]( const Repetition& r, int cycle ) -> const UsbLogEntry& {
+            return timeline.entries[ r.cycles[cycle].first() ]; };
+        if ( qMin( a.count(), b.count() ) < needed
+                || start( a, 0 ).clockGroup() != start( b, 0 ).clockGroup() )
+            return {};
+
+        // The closest cycle
+        QVector<int> matches( a.count() );
+        QVector<double> delays( a.count() );
+        int j = 0;
+        for ( int i = 0; i < a.count(); ++i ) {
+            const double time = start( a, i ).time();
+            while ( j + 1 < b.count() && qAbs( start( b, j + 1 ).time() - time )
+                    <= qAbs( start( b, j ).time() - time ) )
+                ++j;
+            matches[i] = j;
+            delays[i] = start( b, j ).time() - time;
+        }
+
+        QVector<double> sorted = delays;
+        std::sort( sorted.begin(), sorted.end() );
+        const double usual = sorted[ sorted.size() / 2 ];
+        const double change = qMin( 0.2 * a.mean, MAX_DELAY_CHANGE );
+        int nb = 0;
+        int previous = -1;
+        for ( int i = 0; i < a.count(); ++i ) {
+            if ( qAbs( delays[i] - usual ) > change || matches[i] == previous ) {
+                matches[i] = -1;
+                continue;
+            }
+            previous = matches[i];
+            ++nb;
+        }
+        return ( qAbs( usual ) <= MAX_MODULE_DELAY && nb >= needed ) ? matches : QVector<int>();
     }
 
     // Look for consecutive copies of the same sequence of symbols
@@ -150,10 +203,12 @@ QString repetitionPattern( const UsbLogEntry& entry )
         .simplified().replace( number, "#" );
 }
 
-QList<Repetition> findRepetitions( const UsbTimeline& timeline, int first, int last )
+QList<Repetition> findRepetitions( const UsbTimeline& timeline, int first, int last,
+        bool usb )
 {
     QList<Repetition> result;
-    findConnections( timeline, first, last, &result );
+    if ( usb )
+        findConnections( timeline, first, last, &result );
 
     // The modules run at the same time, so look at them separately
     struct Sequence { QVector<int> entries; QVector<int> symbols; };
@@ -188,4 +243,89 @@ QList<Repetition> findRepetitions( const UsbTimeline& timeline, int first, int l
     std::sort( result.begin(), result.end(), []( const Repetition& a, const Repetition& b ) {
         return a.first() != b.first() ? a.first() < b.first() : a.kind > b.kind; } );
     return result;
+}
+
+int keepLargest( QList<Repetition>* repetitions, int max_number )
+{
+    const int nb_removed = repetitions->size() - max_number;
+    if ( nb_removed <= 0 )
+        return 0;
+
+    const auto nb_lines = [repetitions]( int i ) {
+        const Repetition& r = repetitions->at( i );
+        return r.count() * r.cycles.first().size(); };
+    QVector<int> order( repetitions->size() );
+    std::iota( order.begin(), order.end(), 0 );
+    std::stable_sort( order.begin(), order.end(),
+            [&]( int a, int b ) { return nb_lines( a ) > nb_lines( b ); } );
+    order.resize( max_number );
+    std::sort( order.begin(), order.end() );
+
+    QList<Repetition> kept;
+    for ( int index : order )
+        kept << repetitions->at( index );
+    *repetitions = kept;
+    return nb_removed;
+}
+
+QList<RepetitionGroup> findGroups( const UsbTimeline& timeline,
+        const QList<Repetition>& repetitions )
+{
+    QList<RepetitionGroup> groups;
+    QVector<bool> used( repetitions.size(), false );
+
+    for ( int leader = 0; leader < repetitions.size(); ++leader ) {
+        const Repetition& main = repetitions[leader];
+        if ( used[leader] || main.mean < MIN_GROUP_PERIOD )
+            continue;
+
+        RepetitionGroup group;
+        group.members << leader;
+        // An empty cycle is not complete, so it is ignored
+        QList<QList<int>> cycles = main.cycles;
+        for ( int i = leader + 1; i < repetitions.size(); ++i ) {
+            if ( used[i] )
+                continue;
+            const QVector<int> matches = matchCycles( timeline, main, repetitions[i] );
+            if ( matches.isEmpty() )
+                continue;
+
+            QList<QList<int>> merged;
+            int nb = 0;
+            for ( int cycle = 0; cycle < cycles.size(); ++cycle ) {
+                merged << QList<int>();
+                if ( cycles[cycle].isEmpty() || matches[cycle] < 0 )
+                    continue;
+                merged.last() = cycles[cycle] + repetitions[i].cycles[ matches[cycle] ];
+                ++nb;
+            }
+            if ( nb < MIN_COUNT || nb < MIN_MATCHING * main.count() )
+                continue;
+            cycles = merged;
+            group.members << i;
+        }
+
+        // The same line can be in several repetitions (e.g. the USB state)
+        QSet<QString> lanes;
+        Repetition all{ Repetition::Modules, QString(), {}, 0, 0, 0 };
+        for ( QList<int>& cycle : cycles ) {
+            if ( cycle.isEmpty() )
+                continue;
+            std::sort( cycle.begin(), cycle.end() );
+            cycle.erase( std::unique( cycle.begin(), cycle.end() ), cycle.end() );
+            for ( int index : cycle )
+                lanes << timeline.entries[index].lane;
+            all.cycles << cycle;
+        }
+        if ( group.members.size() < 2 || lanes.size() < 2 )
+            continue;
+
+        computeIntervals( timeline, &all );
+        group.repetition = all;
+        for ( int member : group.members )
+            used[member] = true;
+        groups << group;
+    }
+
+    return groups;
 }

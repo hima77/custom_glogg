@@ -24,6 +24,7 @@
 #include <QAbstractScrollArea>
 #include <QDialog>
 #include <QTextBrowser>
+#include <QTimer>
 
 #include "analysisreport.h"
 #include "sequencediagram.h"
@@ -61,6 +62,11 @@ class SequenceDiagramView : public QAbstractScrollArea
     double zoom_ = 1.0;
 };
 
+class QLabel;
+class QPushButton;
+class QTreeWidget;
+class QTreeWidgetItem;
+
 // Displays a report with links to the lines of the log
 class ReportBrowser : public QTextBrowser
 {
@@ -85,6 +91,30 @@ class RepetitionWindow : public QDialog
   signals:
     // The user wants to see this line in the log
     void lineRequested( qint64 line );
+    // The user wants to see these sections in the search results, with or without the
+    // current ones
+    void sectionsRequested( const QList<LogSection>& sections, bool keep_results );
+
+  private:
+    QList<LogSection> checkedSections() const;
+    void updateSelection();
+    void checkAll( bool checked );
+    // Sort the rows by this column, or change the order if they already are
+    void sortBy( int column );
+    // Check or uncheck the rows selected by the user
+    void checkSelected( bool checked );
+
+    QList<RepetitionReport::Item> items_;
+    // The children of each item are its cycles
+    QTreeWidget* list_;
+    // In the order of the items, which is not the one of the list if it is sorted
+    QList<QTreeWidgetItem*> rows_;
+    int sortColumn_ = 0;
+    Qt::SortOrder sortOrder_ = Qt::AscendingOrder;
+    // Many rows can change at the same time
+    QTimer selectionTimer_;
+    QLabel* selectionLabel_;
+    QPushButton* addButton_;
 };
 
 // Windows showing the results of an analysis. They are deleted when closed.

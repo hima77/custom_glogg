@@ -21,6 +21,9 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <vector>
+
+#include <QHash>
 
 namespace {
     // An anchor on one side only is used up to this distance (s)
@@ -70,7 +73,7 @@ void LogClock::setLastWall( qint64 wall )
     lastWall_ = wall;
 }
 
-void LogClock::build()
+void LogClock::build( const std::atomic<bool>* interrupted )
 {
     anchors_.clear();
 
@@ -91,7 +94,9 @@ void LogClock::build()
         addAnchor( { sync.kernel, sync.wall - sync.kernel * 1000, SYNC_ERROR,
                 "!@Sync", true } );
     findUtcAnchors();
-    findExactAnchors();
+    findExactAnchors( interrupted );
+    if ( interrupted && *interrupted )
+        return;
     findApproximateAnchors();
     removeUselessAnchors();
     removeDelays();
@@ -166,14 +171,67 @@ void LogClock::findUtcAnchors()
 }
 
 // The same event is in both logs
-void LogClock::findExactAnchors()
+void LogClock::findExactAnchors( const std::atomic<bool>* interrupted )
 {
-    const QList<Anchor> known = anchors_;
     QList<Anchor> found;
+
+    // There can be thousands of events if the connection is not stable, and each one
+    // is compared with all the others: prepare what is needed.
+    QHash<QString, int> state_ids;
+    std::vector<std::vector<double>> walls;     // for each state, sorted
+    const auto id_of = [&]( const QString& state ) {
+        auto id = state_ids.find( state );
+        if ( id == state_ids.end() ) {
+            id = state_ids.insert( state, state_ids.size() );
+            walls.emplace_back();
+        }
+        return *id;
+    };
+    for ( const WallState& w : wallStates_ )
+        walls[ id_of( w.state ) ].push_back( w.wall );
+
+    struct Event { double kernel; int state; };
+    std::vector<Event> events;                  // sorted
+    for ( const KernelState& k : kernelStates_ )
+        if ( k.exact )
+            events.push_back( { k.kernel, id_of( k.state ) } );
+
+    // Number of events around this one, in [first, last), which are also in logcat
+    // with this offset
+    std::vector<size_t> next( walls.size() );
+    const auto count_matches = [&]( size_t first, size_t last, double offset ) {
+        const size_t NOT_SET = static_cast<size_t>( -1 );
+        std::fill( next.begin(), next.end(), NOT_SET );
+        int count = 0;
+        for ( size_t i = first; i < last; ++i ) {
+            const auto& times = walls[ events[i].state ];
+            // (both are sorted, so the position can only increase)
+            size_t& position = next[ events[i].state ];
+            const double time = events[i].kernel * 1000;
+            if ( position == NOT_SET )
+                position = std::upper_bound( times.begin(), times.end(),
+                        time + offset - 2 * MAX_DELAY ) - times.begin();
+            while ( position < times.size() && times[position] - time - offset <= -MAX_DELAY )
+                ++position;
+            if ( position < times.size() && times[position] - time - offset < MAX_DELAY )
+                ++count;
+        }
+        return count;
+    };
+    size_t around_first = 0;
+    size_t around_last = 0;
 
     for ( const KernelState& k : kernelStates_ ) {
         if ( !k.exact )
             continue;
+        if ( interrupted && *interrupted )
+            return;
+
+        while ( k.kernel - events[around_first].kernel > MAX_DISTANCE )
+            ++around_first;
+        while ( around_last < events.size()
+                && events[around_last].kernel - k.kernel <= MAX_DISTANCE )
+            ++around_last;
 
         const Conversion expected = convert( k.kernel );
         double best_offset = 0;
@@ -194,19 +252,7 @@ void LogClock::findExactAnchors()
             }
             else {
                 // Use the delays with the other events around
-                for ( const KernelState& other : kernelStates_ ) {
-                    if ( !other.exact
-                            || std::abs( other.kernel - k.kernel ) > MAX_DISTANCE )
-                        continue;
-                    for ( const WallState& other_wall : wallStates_ ) {
-                        if ( other_wall.state == other.state
-                                && std::abs( other_wall.wall - other.kernel * 1000
-                                    - offset ) < MAX_DELAY ) {
-                            ++score;
-                            break;
-                        }
-                    }
-                }
+                score = count_matches( around_first, around_last, offset );
             }
 
             if ( score > best_score ) {

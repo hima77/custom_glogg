@@ -24,6 +24,7 @@
 
 #include "log.h"
 
+#include <algorithm>
 #include <cassert>
 
 #include <Qt>
@@ -202,6 +203,7 @@ void CrawlerWidget::reload()
     resetLineTimes();
     logFilteredData_->clearSearch();
     logFilteredData_->clearMarks();
+    filteredView->clearSections();
     filteredView->updateData();
     printSearchInfoMessage();
 
@@ -302,6 +304,61 @@ void CrawlerWidget::changeKeywordColor( const QString& pattern, const QColor& co
         filteredView->setKeywordHighlighter( keywordHighlighter_ );
 }
 
+void CrawlerWidget::showSections( const QList<LogSection>& sections, bool keep_results )
+{
+    if ( !keep_results ) {
+        clearResults();
+        keywordHighlighter_.setKeywords( QList<SearchedKeyword>(),
+                QRegularExpression::NoPatternOption );
+        filteredView->setKeywordHighlighter( keywordHighlighter_ );
+        searchState_.resetState();
+        searchInfoLine->hideGauge();
+        stopButton->setEnabled( false );
+    }
+
+    // First the lines of the other files, in their order
+    QList<OtherFileLine> others;
+    for ( const LogSection& section : sections )
+        for ( const QList<OtherFileLine>& cycle : section.others )
+            others << cycle;
+    std::sort( others.begin(), others.end(),
+            []( const OtherFileLine& a, const OtherFileLine& b ) {
+                return a.file != b.file ? a.file < b.file : a.line < b.line; } );
+    logFilteredData_->addOtherLines( others );
+
+    std::vector<qint64> lines;
+    QList<LogSection> numbered = sections;
+    for ( LogSection& section : numbered ) {
+        for ( int i = 0; i < section.cycles.size(); ++i ) {
+            // (only gives their numbers, as they are already there)
+            for ( qint64 number : logFilteredData_->addOtherLines( section.others.value( i ) ) )
+                section.cycles[i] << number;
+            lines.insert( lines.end(), section.cycles[i].begin(), section.cycles[i].end() );
+        }
+    }
+    if ( lines.empty() )
+        return;
+
+    logFilteredData_->addLines( lines );
+    filteredView->addSections( numbered );
+    // (they would not be visible)
+    if ( visibilityModel_->item( visibilityBox->currentIndex() )->data().toInt()
+            == FilteredView::MarksOnly )
+        visibilityBox->setCurrentIndex( 0 );
+    filteredView->updateData();
+    overview_.updateData( logData_->getNbLine() );
+    printSearchInfoMessage( logFilteredData_->getNbMatches()
+            - logFilteredData_->getNbAddedLines() );
+    update();
+
+    if ( !isFollowEnabled() ) {
+        currentLineNumber_ = *std::min_element( lines.begin(), lines.end() );
+        restoreFilteredSelection();
+    }
+    lineTimesNewSearch_ = true;
+    findLineTimes();
+}
+
 void CrawlerWidget::startNewSearch()
 {
     // Record the search line in the recent list
@@ -329,8 +386,9 @@ void CrawlerWidget::updateFilteredView( int nbMatches, int progress, qint64 init
     LOG(logDEBUG) << "updateFilteredView received.";
 
     if ( progress == 100 ) {
-        // Searching done
-        printSearchInfoMessage( nbMatches );
+        // Searching done (what the user has removed is not counted)
+        printSearchInfoMessage( logFilteredData_->getNbMatches()
+                - logFilteredData_->getNbAddedLines() );
         searchInfoLine->hideGauge();
         // De-activate the stop button
         stopButton->setEnabled( false );
@@ -445,7 +503,17 @@ void CrawlerWidget::describeResults( T* results, qint64 max_lines ) const
     results->description = ( max_lines < nb_lines ?
             tr( "first %1 of %2 lines" ).arg( max_lines ).arg( nb_lines ) :
             tr( "%1 lines" ).arg( nb_lines ) )
+        + ( logFilteredData_->getNbAddedLines() == 0 ? QString() :
+                tr( ", %1 of them from repetitions" ).arg( logFilteredData_->getNbAddedLines() ) )
         + ( pattern.isEmpty() ? QString() : ": " + pattern );
+}
+
+void CrawlerWidget::addFilteredLine( ChosenLines* lines, qint64 index ) const
+{
+    const qint64 number = logFilteredData_->getMatchingLineNumber( index );
+    const OtherFileLine* other = logFilteredData_->otherLine( number );
+    lines->add( other ? other->file : QString(), other ? other->line : number,
+            filteredView->repetition( static_cast<int>( index ) ) );
 }
 
 AiPanel::Lines CrawlerWidget::resultLinesForAi() const
@@ -454,11 +522,27 @@ AiPanel::Lines CrawlerWidget::resultLinesForAi() const
     const qint64 nb_lines = logFilteredData_->getNbLine();
     describeResults( &results, nb_lines );
     if ( results.error.isEmpty() ) {
-        results.lines.reserve( nb_lines );
         for ( qint64 i = 0; i < nb_lines; ++i )
-            results.lines.push_back( logFilteredData_->lineInFileOrder( i ) );
+            addFilteredLine( &results.lines, i );
+        results.lines.sort();
     }
     return results;
+}
+
+AiPanel::Lines CrawlerWidget::selectedLinesForAi() const
+{
+    AiPanel::Lines selected;
+    for ( int line : lastFocusedView_->getSelectedLines() ) {
+        if ( lastFocusedView_ == filteredView )
+            addFilteredLine( &selected.lines, line );
+        else
+            selected.lines.add( QString(), line, QString() );
+    }
+    selected.lines.sort();
+    selected.description = tr( "%1 lines" ).arg( selected.lines.size() );
+    if ( selected.lines.size() == 0 )
+        selected.error = tr( "No text is selected in the log" );
+    return selected;
 }
 
 AiPanel::Results CrawlerWidget::resultsForAi() const
@@ -483,9 +567,14 @@ AiPanel::Results CrawlerWidget::resultsForAi() const
         QString line = logFilteredData_->getLineString( i );
         if ( line.endsWith( '\r' ) )
             line.chop( 1 );
-        results.text += QString::number( logFilteredData_->getMatchingLineNumber( i ) + 1 ) + ": "
+        const qint64 number = logFilteredData_->getMatchingLineNumber( i );
+        const OtherFileLine* other = logFilteredData_->otherLine( number );
+        const QString repetition = filteredView->repetition( static_cast<int>( i ) );
+        results.text += ( other ? other->file + ":" + QString::number( other->line + 1 ) :
+                QString::number( number + 1 ) ) + ": "
             + ( time.valid && time.converted ?
                     QString( QChar( 0x2248 ) ) + time.toString() + " " : QString() )
+            + ( repetition.isEmpty() ? QString() : "[" + repetition + "] " )
             + line + "\n";
     }
     return results;
@@ -503,6 +592,9 @@ void CrawlerWidget::sortByTimeChanged( bool sorted )
 void CrawlerWidget::jumpToMatchingLine(int filteredLineNb)
 {
     int mainViewLine = logFilteredData_->getMatchingLineNumber(filteredLineNb);
+    // (there is nothing to show for a line of another file)
+    if ( LogFilteredData::isOtherLine( mainViewLine ) )
+        return;
     logMainView->selectAndDisplayLine(mainViewLine);  // FIXME: should be done with a signal.
 }
 
@@ -537,6 +629,8 @@ void CrawlerWidget::markLineFromFiltered( qint64 line )
 {
     if ( line < logFilteredData_->getNbLine() ) {
         qint64 line_in_file = logFilteredData_->getMatchingLineNumber( line );
+        if ( LogFilteredData::isOtherLine( line_in_file ) )
+            return;
         if ( logFilteredData_->filteredLineTypeByIndex( line )
                 == LogFilteredData::Mark )
             logFilteredData_->deleteMark( line_in_file );
@@ -667,6 +761,7 @@ void CrawlerWidget::fileChangedHandler( LogData::MonitoredFileStatus status )
         if ( ! searchInfoLine->text().isEmpty() ) {
             // Invalidate the search
             logFilteredData_->clearSearch();
+            filteredView->clearSections();
             filteredView->updateData();
             searchState_.truncateFile();
             printSearchInfoMessage();
@@ -714,14 +809,16 @@ void CrawlerWidget::searchBackward()
 void CrawlerWidget::searchRefreshChangedHandler( int state )
 {
     searchState_.setAutorefresh( state == Qt::Checked );
-    printSearchInfoMessage( logFilteredData_->getNbMatches() );
+    printSearchInfoMessage( logFilteredData_->getNbMatches()
+            - logFilteredData_->getNbAddedLines() );
 }
 
 void CrawlerWidget::searchTextChangeHandler()
 {
     // We suspend auto-refresh
     searchState_.changeExpression();
-    printSearchInfoMessage( logFilteredData_->getNbMatches() );
+    printSearchInfoMessage( logFilteredData_->getNbMatches()
+            - logFilteredData_->getNbAddedLines() );
 }
 
 void CrawlerWidget::changeFilteredViewVisibility( int index )
@@ -757,7 +854,8 @@ void CrawlerWidget::mouseHoveredOverMatch( qint64 line )
 {
     qint64 line_in_mainview = logFilteredData_->getMatchingLineNumber( line );
 
-    overviewWidget_->highlightLine( line_in_mainview );
+    if ( !LogFilteredData::isOtherLine( line_in_mainview ) )
+        overviewWidget_->highlightLine( line_in_mainview );
 }
 
 void CrawlerWidget::activityDetected()
@@ -922,20 +1020,16 @@ void CrawlerWidget::setup()
             [this]() { return sharedLogData_.lock(); },
             [this]() { return resultsForAi(); },
             [this]( AiCli::Context input ) {
-                if ( input == AiCli::Context::Results )
-                    return resultLinesForAi();
-                AiPanel::Lines selected;
-                selected.lines = lastFocusedView_->getSelectedFileLines();
-                selected.description = tr( "%1 lines" ).arg( selected.lines.size() );
-                if ( selected.lines.empty() )
-                    selected.error = tr( "No text is selected in the log" );
-                return selected;
+                return ( input == AiCli::Context::Results ) ? resultLinesForAi() :
+                    selectedLinesForAi();
             } );
     connect( aiPanel_, &AiPanel::lineRequested, this, [this]( qint64 line ) {
         // (the file could have been truncated since the analysis)
         if ( line < logData_->getNbLine() )
             logMainView->selectAndDisplayLine( static_cast<int>( line ) );
     } );
+    connect( aiPanel_, &AiPanel::sectionsRequested, this, &CrawlerWidget::showSections );
+    connect( aiPanel_, &AiPanel::keywordsSuggested, this, &CrawlerWidget::keywordsSuggested );
     addWidget( aiPanel_ );
     // (it is hidden from the menu)
     setCollapsible( indexOf( aiPanel_ ), false );
@@ -989,6 +1083,8 @@ void CrawlerWidget::setup()
             this, SLOT( updateLineNumberHandler( int ) ) );
     connect(logMainView, SIGNAL( markLine( qint64 ) ),
             this, SLOT( markLineFromMain( qint64 ) ) );
+    connect(filteredView, &FilteredView::removeLinesRequested,
+            this, &CrawlerWidget::removeFromResults );
     connect(filteredView, SIGNAL( markLine( qint64 ) ),
             this, SLOT( markLineFromFiltered( qint64 ) ) );
 
@@ -1047,9 +1143,32 @@ void CrawlerWidget::setup()
             logMainView, SLOT( setFocus() ) );
 }
 
-// Create a new search using the text passed, replace the currently
-// used one and destroy the old one.
-void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
+void CrawlerWidget::removeFromResults( const std::vector<qint64>& lines )
+{
+    if ( lines.empty() )
+        return;
+
+    // The line after the removed ones will be selected
+    const int position = logFilteredData_->getLineIndexNumber( lines.front() );
+    logFilteredData_->removeLines( lines );
+    filteredView->removeFromSections( lines );
+
+    filteredView->updateData();
+    logMainView->updateData();
+    overview_.updateData( logData_->getNbLine() );
+    // (it is updated at the end of the search if there is one)
+    if ( !stopButton->isEnabled() )
+        printSearchInfoMessage( logFilteredData_->getNbMatches()
+                - logFilteredData_->getNbAddedLines() );
+    // Also update the top window for the coloured bullets.
+    update();
+
+    const int nb_lines = static_cast<int>( logFilteredData_->getNbLine() );
+    if ( nb_lines > 0 )
+        filteredView->selectAndDisplayLine( qBound( 0, position, nb_lines - 1 ) );
+}
+
+void CrawlerWidget::clearResults()
 {
     // Interrupt the search if it's ongoing
     logFilteredData_->interruptSearch();
@@ -1065,6 +1184,27 @@ void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
 
     nbMatches_ = 0;
 
+    // The results are only sorted once the search is finished
+    lineTimesThread_->interrupt();
+    lineTimesPending_ = false;
+    lineTimesNewSearch_ = true;
+    logFilteredData_->setLineTimes( nullptr );
+
+    // Clear and recompute the content of the filtered window.
+    logFilteredData_->clearSearch();
+    filteredView->clearSections();
+    filteredView->updateData();
+
+    // Update the match overview
+    overview_.updateData( logData_->getNbLine() );
+}
+
+// Create a new search using the text passed, replace the currently
+// used one and destroy the old one.
+void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
+{
+    clearResults();
+
     // Set the pattern case insensitive if needed
     QRegularExpression::PatternOptions patternOptions =
             QRegularExpression::UseUnicodePropertiesOption
@@ -1079,19 +1219,6 @@ void CrawlerWidget::replaceCurrentSearch( const QString& searchText )
     keywordHighlighter_.setKeywords( is_keyword_search ?
             searchedKeywords_ : QList<SearchedKeyword>(), patternOptions );
     filteredView->setKeywordHighlighter( keywordHighlighter_ );
-
-    // The results are only sorted once the search is finished
-    lineTimesThread_->interrupt();
-    lineTimesPending_ = false;
-    lineTimesNewSearch_ = true;
-    logFilteredData_->setLineTimes( nullptr );
-
-    // Clear and recompute the content of the filtered window.
-    logFilteredData_->clearSearch();
-    filteredView->updateData();
-
-    // Update the match overview
-    overview_.updateData( logData_->getNbLine() );
 
     if ( !searchText.isEmpty() ) {
 
@@ -1180,6 +1307,15 @@ void CrawlerWidget::printSearchInfoMessage( int nbMatches )
             text = tr("File truncated on disk, previous search results are not valid anymore.");
             break;
     }
+
+    const auto nb_added = logFilteredData_->getNbAddedLines();
+    if ( nb_added > 0 )
+        text += ( text.isEmpty() ? "" : " " )
+            + tr( "%1 lines added from the repetitions." ).arg( nb_added );
+    const auto nb_removed = logFilteredData_->getNbRemovedLines();
+    if ( nb_removed > 0 )
+        text += ( text.isEmpty() ? "" : " " )
+            + tr( "%1 line%2 removed." ).arg( nb_removed ).arg( nb_removed > 1 ? "s" : "" );
 
     searchInfoLine->setPalette( searchInfoLineDefaultPalette );
     searchInfoLine->setText( text );

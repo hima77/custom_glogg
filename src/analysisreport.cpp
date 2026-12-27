@@ -18,6 +18,8 @@
 
 #include "analysisreport.h"
 
+#include <algorithm>
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -73,10 +75,58 @@ namespace {
     const char* const TABLE = "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" "
         "width=\"100%\">\n<tr>";
 
-    QString repetitionTitle( const Repetition& repetition )
+    QString repetitionTitle( const UsbTimeline& timeline, const Repetition& repetition )
     {
-        return repetition.kind == Repetition::Connection ?
-            k( "USB 연결 끊김/재연결" ) : laneTitle( repetition.lane );
+        if ( repetition.kind == Repetition::Connection )
+            return k( "USB 연결 끊김/재연결" );
+        if ( repetition.kind == Repetition::Lines )
+            return laneTitle( repetition.lane );
+
+        // In the order of the events
+        QStringList modules;
+        for ( int index : repetition.cycles.first() ) {
+            const QString title = laneTitle( timeline.entries[index].lane );
+            if ( !modules.contains( title ) )
+                modules << title;
+        }
+        return modules.join( k( " → " ) );
+    }
+
+    // Lines of a cycle in the table, all of them are below
+    const int MAX_PATTERNS = 10;
+    const int MAX_PATTERN_LENGTH = 120;
+
+    QStringList cyclePatterns( const UsbTimeline& timeline, const Repetition& repetition )
+    {
+        const QList<int>& cycle = repetition.cycles.first();
+        QStringList patterns;
+        for ( int i = 0; i < qMin( MAX_PATTERNS, cycle.size() ); ++i ) {
+            const UsbLogEntry& entry = timeline.entries[ cycle[i] ];
+            const QString pattern = repetitionPattern( entry );
+            // (the lines of logcat already start with the name of most of the modules)
+            const UsbLane* lane = UsbLanes::find( entry.lane );
+            const bool named = repetition.kind != Repetition::Modules || !lane
+                || pattern.startsWith( lane->title );
+            patterns << QString::number( i + 1 ) + ". "
+                + ( named ? QString() : "[" + lane->title + "] " )
+                + pattern.left( MAX_PATTERN_LENGTH )
+                + ( pattern.length() > MAX_PATTERN_LENGTH ? "..." : "" );
+        }
+        if ( cycle.size() > MAX_PATTERNS )
+            patterns << k( "외 %1줄" ).arg( cycle.size() - MAX_PATTERNS );
+        return patterns;
+    }
+
+    const char* const GROUPS_TITLE = "추천 보기: 여러 모듈에 걸친 묶음";
+    const char* const GROUPS_NOTE = "아래의 모듈별 반복 중에서 비슷한 횟수로, 거의 일정한 시간 차이를 두고 함께 "
+        "일어난 것을 묶었습니다. 시각만 보고 추정한 것이므로 서로 관계없는 로그가 묶일 수도 있습니다.";
+
+    QString memberNames( const RepetitionGroup& group )
+    {
+        QStringList names;
+        for ( int member : group.members )
+            names << "R" + QString::number( member + 1 );
+        return names.join( ", " );
     }
 
     QString repetitionDelays( const Repetition& r )
@@ -85,31 +135,39 @@ namespace {
                 durationText( r.min ), durationText( r.max ) );
     }
 
+    QString omittedNote( int nb )
+    {
+        return k( "반복이 너무 많아 줄 수가 많은 것부터 표시했습니다. 표시하지 않은 반복: %1개" ).arg( nb );
+    }
+
     // Number of links to the cycles
     const int MAX_CYCLES = 30;
 
     QString repetitionsToHtml( const UsbTimeline& timeline,
-            const QList<Repetition>& repetitions, const QStringList& comments, bool links )
+            const QList<Repetition>& repetitions, const QStringList& comments, bool links,
+            const QString& prefix = "R" )
     {
         const bool commented = !comments.join( "" ).isEmpty();
         QString html = TABLE + QString( "<th>#</th><th>" ) + k( "모듈" ) + "</th><th>"
-            + k( "횟수" ) + "</th><th>" + k( "간격" ) + "</th><th>" + k( "구간" )
-            + "</th><th>" + ( commented ? k( "AI 의견" ) : k( "첫 줄" ) ) + "</th></tr>\n";
+            + k( "줄 수" ) + "</th><th>" + k( "횟수" ) + "</th><th>" + k( "간격" )
+            + "</th><th>" + k( "구간" ) + "</th><th width=\"50%\">" + k( "반복되는 줄" )
+            + ( commented ? "</th><th>" + k( "AI 의견" ) : QString() ) + "</th></tr>\n";
         QString details;
         for ( int i = 0; i < repetitions.size(); ++i ) {
             const Repetition& r = repetitions[i];
-            const QString id = "R" + QString::number( i + 1 );
-            const QString pattern = repetitionPattern( timeline.entries[r.first()] );
-            html += "<tr><td>" + id + "</td><td>" + repetitionTitle( r ).toHtmlEscaped()
-                + "</td><td><b>" + k( "%1회" ).arg( r.count() ) + "</b></td><td>"
-                + repetitionDelays( r ) + "</td><td>"
+            const QString id = prefix + QString::number( i + 1 );
+            const QString title = repetitionTitle( timeline, r ).toHtmlEscaped();
+            html += "<tr><td>" + id + "</td><td>" + title + "</td><td>"
+                + k( "%1줄" ).arg( r.cycles.first().size() ) + "</td><td><b>" + k( "%1회" ).arg( r.count() ) + "</b></td><td>"
+                + repetitionDelays( r ).replace( " (", "<br>(" ) + "</td><td>"
                 + timeline.entries[r.first()].displayTime( true ) + "<br>~ "
                 + timeline.entries[r.last()].displayTime( true ) + "</td><td>"
-                + ( commented ? comments.value( i ) :
-                        pattern.left( 80 ) + ( pattern.length() > 80 ? "..." : "" ) )
-                    .toHtmlEscaped() + "</td></tr>\n";
+                + cyclePatterns( timeline, r ).join( "\n" ).toHtmlEscaped()
+                    .replace( "\n", "<br>" )
+                + ( commented ? "</td><td>" + comments.value( i ).toHtmlEscaped() : QString() )
+                + "</td></tr>\n";
 
-            details += "<h4>" + id + ". " + repetitionTitle( r ).toHtmlEscaped()
+            details += "<h4>" + id + ". " + title
                 + k( " - %1회" ).arg( r.count() ) + "</h4>\n";
             for ( int index : r.cycles.first() )
                 details += lineReference( timeline, index, links ) + "\n<div class=\"log\">"
@@ -156,19 +214,26 @@ namespace {
     }
 
     QString repetitionsToMarkdown( const UsbTimeline& timeline,
-            const QList<Repetition>& repetitions, const QStringList& comments )
+            const QList<Repetition>& repetitions, const QStringList& comments,
+            const QString& prefix = "R" )
     {
-        QString text = k( "| # | 모듈 | 횟수 | 간격 | 처음 | 마지막 | AI 의견 |\n"
-                "|---|---|---|---|---|---|---|\n" );
+        const bool commented = !comments.join( "" ).isEmpty();
+        QString text = k( "| # | 모듈 | 줄 수 | 횟수 | 간격 | 처음 | 마지막 | 반복되는 줄 |" )
+            + ( commented ? k( " AI 의견 |" ) : QString() )
+            + "\n|---|---|---|---|---|---|---|---|" + ( commented ? "---|" : "" ) + "\n";
         QString logs;
         for ( int i = 0; i < repetitions.size(); ++i ) {
             const Repetition& r = repetitions[i];
-            text += QString( "| R%1 | " ).arg( i + 1 ) + cell( repetitionTitle( r ) ) + " | "
+            const QString id = prefix + QString::number( i + 1 );
+            const QString title = repetitionTitle( timeline, r );
+            text += "| " + id + " | " + cell( title ) + " | "
+                + QString::number( r.cycles.first().size() ) + " | "
                 + QString::number( r.count() ) + " | " + repetitionDelays( r ) + " | "
                 + timeline.entries[r.first()].displayTime( true ) + " | "
                 + timeline.entries[r.last()].displayTime( true ) + " | "
-                + cell( comments.value( i ) ) + " |\n";
-            logs += QString( "R%1. " ).arg( i + 1 ) + repetitionTitle( r )
+                + cell( cyclePatterns( timeline, r ).join( "\n" ) ).replace( "\n", "<br>" )
+                + ( commented ? " | " + cell( comments.value( i ) ) : QString() ) + " |\n";
+            logs += id + ". " + title
                 + k( " (첫 번째 반복)\n\n" ) + codeBlock( timeline, r.cycles.first() );
         }
         return text + "\n" + logs;
@@ -458,30 +523,130 @@ QString AnalysisReport::save( QString* error ) const
 // RepetitionReport
 //
 
+void RepetitionReport::find( const UsbTimeline& log )
+{
+    timeline = log;
+    repetitions.clear();
+    for ( const Repetition& repetition : findRepetitions( timeline, 0,
+                timeline.entries.size() - 1, topic.kind != RepetitionTopic::Custom ) )
+        repetitions.prepend( repetition );
+    // (what has no wall clock time is older)
+    std::stable_sort( repetitions.begin(), repetitions.end(),
+            [this]( const Repetition& a, const Repetition& b ) {
+                return timeline.entries[a.first()].clockGroup()
+                    < timeline.entries[b.first()].clockGroup(); } );
+    nbOmitted = keepLargest( &repetitions, MAX_REPETITIONS );
+    groups = findGroups( timeline, repetitions );
+}
+
+QString RepetitionReport::title() const
+{
+    return ( topic.kind == RepetitionTopic::All ? k( "전체" ) : topic.name )
+        + k( " 로그 반복 구간" );
+}
+
+QList<RepetitionReport::Item> RepetitionReport::items() const
+{
+    QList<Item> result;
+    const auto add = [&]( const Repetition& repetition, const QString& name ) {
+        const auto period = [this]( int first, int last ) {
+            return timeline.entries[first].displayTime( true ) + " ~ "
+                + timeline.entries[last].displayTime( true );
+        };
+        Item item = { repetitionTitle( timeline, repetition ), cyclePatterns( timeline, repetition ),
+            repetition.count(), period( repetition.first(), repetition.last() ),
+            { name, {}, {} }, {}, {}, {} };
+        for ( const QList<int>& cycle : repetition.cycles ) {
+            QList<qint64> lines;
+            QList<OtherFileLine> others;
+            for ( int index : cycle ) {
+                const UsbLogEntry& entry = timeline.entries[index];
+                if ( entry.file == 0 ) {
+                    lines << entry.line;
+                    continue;
+                }
+                const bool kernel = entry.source != UsbLogEntry::Logcat;
+                const QString file = QFileInfo( timeline.files[entry.file] ).fileName();
+                others << OtherFileLine{ file, entry.line, entry.text, { entry.hasWallTime, kernel,
+                    entry.wallTime, kernel ? entry.kernelTime : -1,
+                    entry.source == UsbLogEntry::LastKmsg } };
+                if ( !item.otherFiles.contains( file ) )
+                    item.otherFiles << file;
+            }
+            item.section.cycles << lines;
+            item.section.others << others;
+            item.cyclePeriods << period( cycle.first(), cycle.last() );
+            item.cycleTexts << timeline.entries[cycle.first()].text;
+        }
+        result << item;
+    };
+    for ( int i = 0; i < groups.size(); ++i )
+        add( groups[i].repetition, "G" + QString::number( i + 1 ) );
+    for ( int i = 0; i < repetitions.size(); ++i )
+        add( repetitions[i], "R" + QString::number( i + 1 ) );
+    return result;
+}
+
 QString RepetitionReport::toHtml( bool links ) const
 {
     QStringList names;
     for ( const QString& file : timeline.files.mid( 1 ) )
         names << QFileInfo( file ).fileName();
 
+    QString groups_html;
+    if ( !groups.isEmpty() ) {
+        QList<Repetition> list;
+        QStringList members;
+        for ( const RepetitionGroup& group : groups ) {
+            list << group.repetition;
+            members << "G" + QString::number( list.size() ) + " = " + memberNames( group );
+        }
+        groups_html = "<h3>" + k( GROUPS_TITLE ) + "</h3>\n<p>" + k( GROUPS_NOTE ) + "<br>"
+            + members.join( "<br>" ) + "</p>\n"
+            + repetitionsToHtml( timeline, list, QStringList(), links, "G" )
+            + "<h3>" + k( "모듈별 반복" ) + "</h3>\n";
+    }
+
     return QString( "<!DOCTYPE html>\n<html lang=\"ko\"><head><meta charset=\"utf-8\"><title>" )
-        + k( "USB 로그 반복 구간" ) + "</title><style>\n" + STYLE + "</style></head><body>\n<h2>"
-        + k( "USB 로그 반복 구간" ) + "</h2>\n<p>" + k( "로그 파일: " )
+        + title().toHtmlEscaped() + "</title><style>\n" + STYLE + "</style></head><body>\n<h2>"
+        + title().toHtmlEscaped() + "</h2>\n<p>" + k( "로그 파일: " )
         + timeline.files.value( 0 ).toHtmlEscaped() + "<br>"
+        + ( input.isEmpty() ? QString() : k( "입력 데이터: " ) + input.toHtmlEscaped() + "<br>" )
         + ( names.isEmpty() ? QString() :
                 k( "함께 사용한 로그: " ) + names.join( ", " ).toHtmlEscaped() + "<br>" )
         + k( "숫자만 다른 같은 로그가 같은 순서로 3회(한 줄이면 5회) 이상 이어진 구간입니다. "
-                "AI 없이 계산한 결과이며, 최근 구간부터 표시합니다." ) + "</p>\n"
+                "AI 없이 계산한 결과이며, 최근 구간부터 표시합니다." )
+        + ( nbOmitted == 0 ? QString() : "<br>" + omittedNote( nbOmitted ) ) + "</p>\n"
+        + groups_html
         + repetitionsToHtml( timeline, repetitions, QStringList(), links )
         + "</body></html>\n";
 }
 
+QString RepetitionReport::toMarkdown() const
+{
+    QString groups_text;
+    if ( !groups.isEmpty() ) {
+        QList<Repetition> list;
+        QString members;
+        for ( const RepetitionGroup& group : groups ) {
+            list << group.repetition;
+            members += "- G" + QString::number( list.size() ) + " = " + memberNames( group ) + "\n";
+        }
+        groups_text = "## " + k( GROUPS_TITLE ) + "\n\n" + k( GROUPS_NOTE ) + "\n\n"
+            + members + "\n" + repetitionsToMarkdown( timeline, list, QStringList(), "G" )
+            + k( "## 모듈별 반복\n\n" );
+    }
+
+    return "# " + title() + k( "\n\n- 로그 파일: " ) + timeline.files.value( 0 ) + "\n"
+        + ( input.isEmpty() ? QString() : k( "- 입력 데이터: " ) + input + "\n" )
+        + ( nbOmitted == 0 ? QString() : "- " + omittedNote( nbOmitted ) + "\n" ) + "\n"
+        + groups_text + repetitionsToMarkdown( timeline, repetitions, QStringList() );
+}
+
 QString RepetitionReport::save( QString* error ) const
 {
-    return saveFiles( "repetitions", {
+    return saveFiles( "repetitions_" + topic.name, {
         { "repetitions.html", toHtml( false ).toUtf8() },
-        { "repetitions.md", ( k( "# USB 로그 반복 구간\n\n- 로그 파일: " )
-                + timeline.files.value( 0 ) + "\n\n"
-                + repetitionsToMarkdown( timeline, repetitions, QStringList() ) ).toUtf8() },
+        { "repetitions.md", toMarkdown().toUtf8() },
     }, error );
 }

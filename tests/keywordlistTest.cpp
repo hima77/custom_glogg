@@ -5,6 +5,7 @@
 
 #include "data/abstractlogdata.h"
 #include "keywordhighlighter.h"
+#include "keywordsuggestion.h"
 #include "keywordlist.h"
 
 using namespace testing;
@@ -155,4 +156,53 @@ TEST( KeywordHighlighterTest, ColorCanBeChanged ) {
             == QVector<QColor>( { Qt::green, Qt::blue } ) );
     ASSERT_TRUE( KeywordHighlighter::textColor( Qt::yellow ) == QColor( Qt::black ) );
     ASSERT_TRUE( KeywordHighlighter::textColor( Qt::darkBlue ) == QColor( Qt::white ) );
+}
+
+TEST( KeywordSuggestionTest, KeywordsAreReadFromTheAnswer ) {
+    QList<Keyword> keywords;
+    int rejected = 0;
+    QString error;
+    ASSERT_TRUE( KeywordSuggestion::parse( R"(Here:
+```json
+{"keywords": [
+  {"comment": "state\n of <> USB", "pattern": "USB_STATE=\\w+"},
+  {"comment": "[AI] again", "pattern": "\\bfail\\b"},
+  {"comment": "same", "pattern": "USB_STATE=\\w+"},
+  {"comment": "not valid", "pattern": "a("},
+  {"comment": "everything", "pattern": ".*"},
+  {"comment": "color", "pattern": "a<>#ff0000"},
+  {"comment": "empty", "pattern": ""}
+]}
+```)", &keywords, &rejected, &error ) ) << error.toStdString();
+    ASSERT_THAT( keywords.size(), Eq( 2 ) );
+    ASSERT_THAT( rejected, Eq( 4 ) );
+    ASSERT_TRUE( keywords[0].pattern == "USB_STATE=\\w+" );
+    ASSERT_TRUE( keywords[0].comment.startsWith( "[AI] state of" ) );
+    ASSERT_FALSE( keywords[0].comment.contains( "<>" ) );
+    ASSERT_TRUE( keywords[1].comment == "[AI] again" );
+    ASSERT_TRUE( keywords[1].pattern == "\\bfail\\b" );
+}
+
+TEST( KeywordSuggestionTest, UnusableAnswersAreRefused ) {
+    QList<Keyword> keywords;
+    int rejected = 0;
+    QString error;
+    for ( const char* answer : { "no json", "{\"a\": 1}", "{\"keywords\": []}",
+            "{\"keywords\": [{\"comment\": \"a\", \"pattern\": \"(\"}]}",
+            // The backslashes would be lost
+            R"({"keywords": [{"comment": "a", "pattern": "USB_STATE=\w+"}]})",
+            R"({"keywords": [{"comment": "a", "pattern": "\bfail"}]})" } ) {
+        error.clear();
+        ASSERT_FALSE( KeywordSuggestion::parse( answer, &keywords, &rejected, &error ) ) << answer;
+        ASSERT_FALSE( error.isEmpty() );
+        ASSERT_TRUE( keywords.isEmpty() );
+    }
+}
+
+TEST( KeywordSuggestionTest, PromptDependsOnTheLog ) {
+    const QString prompt = KeywordSuggestion::prompt( "MTP 100% %1", true );
+    ASSERT_TRUE( prompt.contains( "<scenario>\nMTP 100% %1\n</scenario>" ) );
+    ASSERT_TRUE( prompt.contains( "USB_STATE=\\\\w+" ) );
+    ASSERT_TRUE( prompt != KeywordSuggestion::prompt( "MTP 100% %1", false ) );
+    ASSERT_TRUE( KeywordSuggestion::prompt( "a", true, "bad JSON" ).contains( "bad JSON" ) );
 }

@@ -71,8 +71,9 @@ inner_linux() {
       qmake "$ROOT/glogg.pro" CONFIG+="$MODE" GLOGG_VERSION="$VERSION"
       make -j"$JOBS" )
     install -m 755 "$bdir/$MODE/custom_glogg" "dist/linux/$OUTPUT_NAME"
-    # Keep the scenarios of the user
+    # Keep the scenarios and topics of the user
     [ -e dist/linux/scenario.txt ] || install -m 644 scenario.txt dist/linux/
+    [ -e dist/linux/repetition.txt ] || install -m 644 repetition.txt dist/linux/
     log "Done: dist/linux/$OUTPUT_NAME"
 }
 
@@ -80,10 +81,11 @@ inner_win() {
     local bdir="build/win-$MODE" out="dist/win"
     local sysroot=/usr/x86_64-w64-mingw32/sys-root/mingw
     mkdir -p "$bdir"
-    # Keep the scenarios of the user
+    # Keep the scenarios and topics of the user
     mkdir -p "$out"
     [ -e "$out/scenario.txt" ] || cp scenario.txt "$out/"
-    find "$out" -mindepth 1 -maxdepth 1 ! -name scenario.txt -exec rm -rf {} +
+    [ -e "$out/repetition.txt" ] || cp repetition.txt "$out/"
+    find "$out" -mindepth 1 -maxdepth 1 ! -name scenario.txt ! -name repetition.txt -exec rm -rf {} +
     mkdir -p "$out/platforms" "$out/styles"
     ( cd "$bdir"
       x86_64-w64-mingw32-qmake-qt5 "$ROOT/glogg.pro" \

@@ -37,6 +37,7 @@
 
 #include "keywordhighlighter.h"
 #include "lineclock.h"
+#include "logsection.h"
 
 class QMenu;
 class QAction;
@@ -176,8 +177,8 @@ class AbstractLogView :
     int getTopLine() const;
     // Return the text of the current selection.
     QString getSelection() const;
-    // Lines of the file (starting at 0) which are at least partially selected
-    std::vector<qint64> getSelectedFileLines() const;
+    // Lines of the view which are at least partially selected
+    QList<int> getSelectedLines() const;
     // Instructs the widget to select the whole text.
     void selectAll();
 
@@ -212,6 +213,10 @@ class AbstractLogView :
     virtual bool hasTimes() const { return false; }
     // Time to display for the passed line
     virtual LineTime lineTime( int ) const { return { false, false, 0 }; }
+    // Number of characters of the longest label of a section, 0 if there is none
+    virtual int sectionLabelLength() const { return 0; }
+    // The section containing this line
+    virtual SectionLine sectionLine( int ) const { return SectionLine(); }
 
     // Get the overview associated with this view, or NULL if there is none
     Overview* getOverview() const { return overview_; }

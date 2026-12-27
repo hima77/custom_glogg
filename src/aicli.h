@@ -19,6 +19,7 @@
 #define AICLI_H
 
 #include <QByteArray>
+#include <QJsonObject>
 #include <QProcessEnvironment>
 #include <QString>
 #include <QStringList>
@@ -70,6 +71,10 @@ QStringList runArguments( Provider provider, const QString& model,
 // formatted, and log_file the file containing them.
 QString buildPrompt( const QString& user_prompt, Context context,
         const QString& log_file, const QString& selection );
+
+// Read the JSON object of an answer, which can be surrounded by text or a code block.
+// Return false and set the error if there is none.
+bool parseJsonAnswer( const QString& answer, QJsonObject* object, QString* error );
 
 // Longest selection sent (in characters)
 extern const int MAX_SELECTION_LENGTH;

@@ -28,11 +28,12 @@
 struct Repetition {
     enum Kind {
         Lines,          // the same lines of a module, except for the numbers
-        Connection      // the USB connection is lost again and again
+        Connection,     // the USB connection is lost again and again
+        Modules         // repetitions of several modules, happening together
     };
 
     Kind kind;
-    QString lane;       // empty for Connection
+    QString lane;       // only for Lines
     // Entries of the timeline for each cycle, never empty
     QList<QList<int>> cycles;
     // Delay between the beginning of the cycles, in ms
@@ -47,7 +48,24 @@ struct Repetition {
 
 // Look for the repetitions between two entries of the timeline (inclusive),
 // sorted by time. This does not use the AI.
-QList<Repetition> findRepetitions( const UsbTimeline& timeline, int first, int last );
+// If usb is not set, the USB connections are not looked for.
+QList<Repetition> findRepetitions( const UsbTimeline& timeline, int first, int last,
+        bool usb = true );
+
+// Only keep the repetitions with the most lines, in the same order. Return how many of
+// them have been removed.
+int keepLargest( QList<Repetition>* repetitions, int max_number );
+
+// Repetitions of different modules which are probably the same thing
+struct RepetitionGroup {
+    Repetition repetition;      // of kind Modules, with the lines of all the modules
+    QList<int> members;         // indexes in the list of repetitions
+};
+
+// Look for the repetitions which happen together: as many times, and always with about
+// the same delay between them. This is only a guess. In the order of the list.
+QList<RepetitionGroup> findGroups( const UsbTimeline& timeline,
+        const QList<Repetition>& repetitions );
 
 // Text without what changes at each repetition: numbers and addresses
 QString repetitionPattern( const UsbLogEntry& entry );

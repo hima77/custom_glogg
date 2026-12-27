@@ -143,7 +143,14 @@ class CrawlerWidget : public QSplitter,
     // available) has changed
     void dataStatusChanged( DataStatus status );
 
+    // The AI suggests these keywords
+    void keywordsSuggested( const QList<Keyword>& keywords );
+
   private slots:
+    // Add the lines of these sections to the filtered view, even from another file
+    void showSections( const QList<LogSection>& sections, bool keep_results );
+    // Remove these lines from the filtered view (not from the log)
+    void removeFromResults( const std::vector<qint64>& lines );
     // The times of the lines have been found
     void lineTimesFound();
     void sortByTimeChanged( bool sorted );
@@ -238,6 +245,8 @@ class CrawlerWidget : public QSplitter,
     // Private functions
     void setup();
     void replaceCurrentSearch( const QString& searchText );
+    // Interrupt the search and clear the results
+    void clearResults();
     void updateSearchCombo();
     AbstractLogView* activeView() const;
     void printSearchInfoMessage( int nbMatches = 0 );
@@ -292,6 +301,9 @@ class CrawlerWidget : public QSplitter,
     AiPanel::Results resultsForAi() const;
     // Lines displayed in the filtered view, for the same purpose
     AiPanel::Lines resultLinesForAi() const;
+    AiPanel::Lines selectedLinesForAi() const;
+    // Add this line of the filtered view, which can be from another file
+    void addFilteredLine( ChosenLines* lines, qint64 index ) const;
     // Fill the description and the error
     template <typename T> void describeResults( T* results, qint64 max_lines ) const;
     // Find the time of the lines displayed in the filtered view

@@ -204,7 +204,10 @@ QString buildPrompt( const QString& user_prompt, Context context,
         "refer to a line, not its position in the results. The lines of the kernel "
         "log start with the seconds since the boot between brackets: for them, "
         "the line number is followed by \"\u2248\" and the wall clock time computed "
-        "from it, to compare it with the other lines. ";
+        "from it, to compare it with the other lines. If there is a name of file before "
+        "the line number (e.g. \"sfslog.0:12:\"), the line is from this other log of the "
+        "same device. The user can have added repetitions: \"[G1 2/3]\" before the original "
+        "line means that it is from the 2nd of the 3 times the sequence G1 happens. ";
 
     QString prompt = user_prompt;
 
@@ -235,6 +238,27 @@ QString buildPrompt( const QString& user_prompt, Context context,
     }
 
     return prompt;
+}
+
+bool parseJsonAnswer( const QString& answer, QJsonObject* object, QString* error )
+{
+    const int first = answer.indexOf( '{' );
+    const int last = answer.lastIndexOf( '}' );
+    if ( first < 0 || last < first ) {
+        *error = "there is no JSON object in the answer";
+        return false;
+    }
+
+    QJsonParseError parse_error;
+    const auto document = QJsonDocument::fromJson(
+            answer.mid( first, last - first + 1 ).toUtf8(), &parse_error );
+    if ( !document.isObject() ) {
+        *error = "invalid JSON: " + parse_error.errorString();
+        return false;
+    }
+
+    *object = document.object();
+    return true;
 }
 
 }

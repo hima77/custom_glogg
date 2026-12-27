@@ -19,6 +19,8 @@
 #ifndef LOGCLOCK_H
 #define LOGCLOCK_H
 
+#include <atomic>
+
 #include <QList>
 #include <QString>
 
@@ -63,8 +65,9 @@ class LogClock
     // Time of the last logcat line, used to guess the time zone
     void setLastWall( qint64 wall );
 
-    // Look for the anchors, to be called once all data are added.
-    void build();
+    // Look for the anchors, to be called once all data are added. The result must not
+    // be used if it has been interrupted.
+    void build( const std::atomic<bool>* interrupted = nullptr );
 
     Conversion convert( double kernel ) const;
 
@@ -79,7 +82,7 @@ class LogClock
     void addAnchor( const Anchor& anchor );
     void findUtcAnchors();
     void removeUselessAnchors();
-    void findExactAnchors();
+    void findExactAnchors( const std::atomic<bool>* interrupted );
     void findApproximateAnchors();
     void removeDelays();
 

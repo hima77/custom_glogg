@@ -1119,14 +1119,9 @@ int AbstractLogView::getTopLine() const
     return firstLine;
 }
 
-std::vector<qint64> AbstractLogView::getSelectedFileLines() const
+QList<int> AbstractLogView::getSelectedLines() const
 {
-    std::vector<qint64> lines;
-    for ( int line : selection_.getLines() )
-        lines.push_back( displayLineNumber( line ) - 1 );
-    // (the filtered view can be sorted by time)
-    std::sort( lines.begin(), lines.end() );
-    return lines;
+    return selection_.getLines();
 }
 
 QString AbstractLogView::getSelection() const
@@ -1563,6 +1558,16 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
         contentStartPosX += width;
     }
 
+    // And for the sections
+    const int section_length = sectionLabelLength();
+    const int sectionAreaStartX = contentStartPosX;
+    const int sectionAreaWidth = section_length * charWidth_ + 2 * LINE_NUMBER_PADDING;
+    if ( section_length > 0 ) {
+        painter.fillRect( sectionAreaStartX, 0, sectionAreaWidth, paintDeviceHeight,
+                QColor( 0xec, 0xec, 0xec ) );
+        contentStartPosX += sectionAreaWidth;
+    }
+
     painter.drawLine( BULLET_AREA_WIDTH, 0,
                       BULLET_AREA_WIDTH, paintDeviceHeight - 1 );
 
@@ -1582,6 +1587,9 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
         const QString line = lines[i];
         const QString cutLine = line.mid( firstCol, nbCols );
 
+        const SectionLine section =
+            section_length > 0 ? sectionLine( line_index ) : SectionLine();
+
         if ( selection_.isLineSelected( line_index ) ) {
             // Reverse the selected line
             foreColor = palette.color( QPalette::HighlightedText );
@@ -1591,6 +1599,10 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
         else if ( filterSet->matchLine( logData->getLineString( line_index ),
                     &foreColor, &backColor ) ) {
             // Apply a filter to the line
+        }
+        else if ( section.color.isValid() ) {
+            foreColor = KeywordHighlighter::textColor( section.color );
+            backColor = section.color;
         }
         else {
             // Use the default colors
@@ -1750,6 +1762,15 @@ void AbstractLogView::drawTextArea( QPaintDevice* paint_device, int32_t )
             painter.setPen( palette.color( QPalette::Text ) );
             painter.drawText( lineNumberAreaStartX + LINE_NUMBER_PADDING,
                     yPos + fontAscent, lineNumberStr );
+        }
+
+        // Its section
+        if ( section.color.isValid() ) {
+            painter.fillRect( sectionAreaStartX, yPos, sectionAreaWidth, fontHeight,
+                    section.color );
+            painter.setPen( KeywordHighlighter::textColor( section.color ) );
+            painter.drawText( sectionAreaStartX + LINE_NUMBER_PADDING, yPos + fontAscent,
+                    section.file.isEmpty() ? section.label : section.label + " " + section.file );
         }
 
         // And its time

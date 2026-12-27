@@ -21,6 +21,8 @@
 
 #include <QString>
 
+#include "repetitiontopic.h"
+#include "logsection.h"
 #include "usbanalysis.h"
 
 // All what is needed to display an analysis
@@ -49,13 +51,42 @@ struct AnalysisReport {
     QString duration( const UsbAnalysis::Interval& interval ) const;
 };
 
-// Repetitions of a whole log, without AI
+// Repetitions of a log, without AI
 struct RepetitionReport {
+    // More of them are useless, and slow to display
+    static const int MAX_REPETITIONS = 200;
+
+    // Look for the repetitions in the timeline
+    void find( const UsbTimeline& log );
+
+    RepetitionTopic topic = { RepetitionTopic::Usb, "USB", QString(), QString() };
+    QString input;          // part of the log used, empty for all of it
     UsbTimeline timeline;
+    // Number of repetitions left out, as there were too many
+    int nbOmitted = 0;
     // Most recent first
     QList<Repetition> repetitions;
+    // Suggested to the user, see findGroups()
+    QList<RepetitionGroup> groups;
+
+    // All what is in the report, in the same order: the groups, then the repetitions
+    struct Item {
+        QString title;              // modules
+        QStringList patterns;       // lines of a cycle
+        int count;
+        QString period;             // of all of it
+        LogSection section;
+        QStringList otherFiles;     // files containing some of the lines
+        // For each time, its period and its first line
+        QStringList cyclePeriods;
+        QStringList cycleTexts;
+    };
+    QList<Item> items() const;
+
+    QString title() const;
 
     QString toHtml( bool links ) const;
+    QString toMarkdown() const;
     QString save( QString* error ) const;
 };
 

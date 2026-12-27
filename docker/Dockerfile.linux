@@ -1,0 +1,10 @@
+# Build environment for the native Linux build of glogg.
+# The base image should match the host distribution so that the produced
+# binary links against the same Qt/Boost libraries as the host.
+ARG BASE_IMAGE=ubuntu:26.04
+FROM ${BASE_IMAGE}
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential qtbase5-dev qtbase5-dev-tools qtchooser \
+        libqt5dbus5 libboost-program-options-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*

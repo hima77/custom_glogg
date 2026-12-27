@@ -2,7 +2,7 @@ INCLUDE (CheckSymbolExists)
 INCLUDE (CheckCXXSourceCompiles)
 INCLUDE (CheckCXXCompilerFlag)
 
-cmake_minimum_required(VERSION 2.8.12)
+cmake_minimum_required(VERSION 3.5...3.10)
 project(glogg_tests)
 
 # Qt
@@ -22,10 +22,13 @@ if(HAS_WALL)
     set(PARANOID_FLAGS "${PARANOID_FLAGS} -Wall")
 endif(HAS_WALL)
 
-# Compiler
+# Compiler (the recent versions of Google Test need C++17)
+check_cxx_compiler_flag("-std=c++17" COMPILER_SUPPORTS_CXX17)
 check_cxx_compiler_flag("-std=c++11" COMPILER_SUPPORTS_CXX11)
 check_cxx_compiler_flag("-std=c++0x" COMPILER_SUPPORTS_CXX0X)
-if(COMPILER_SUPPORTS_CXX11)
+if(COMPILER_SUPPORTS_CXX17)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++17")
+elseif(COMPILER_SUPPORTS_CXX11)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11")
 elseif(COMPILER_SUPPORTS_CXX0X)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++0x")
@@ -96,6 +99,7 @@ set(glogg_SOURCES
     ../src/gzip.cpp
     ../src/keywordhighlighter.cpp
     ../src/keywordlist.cpp
+    ../src/keywordsuggestion.cpp
     ../src/keywordpanel.cpp
     ../src/timediff.cpp
     ../src/timediffdialog.cpp
@@ -103,6 +107,7 @@ set(glogg_SOURCES
     ../src/linetimes.cpp
     ../src/logclock.cpp
     ../src/repetition.cpp
+    ../src/repetitiontopic.cpp
     ../src/scenariolist.cpp
     ../src/sequencediagram.cpp
     ../src/usbanalysis.cpp
@@ -174,12 +179,15 @@ if (WIN32)
     set(FileWatcherEngine_SOURCES
         ../src/winwatchtowerdriver.cpp
     )
-elseif (LINUX)
-    # set(FileWatcherEngine_SOURCES ../src/inotifywatchtowerdriver.cpp)
 elseif (APPLE)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DGLOGG_SUPPORTS_KQUEUE")
     set(FileWatcherEngine_SOURCES
          ../src/kqueuewatchtowerdriver.cpp
+    )
+elseif (UNIX)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DGLOGG_SUPPORTS_INOTIFY")
+    set(FileWatcherEngine_SOURCES
+        ../src/inotifywatchtowerdriver.cpp
     )
 endif (WIN32)
 

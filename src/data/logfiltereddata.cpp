@@ -26,6 +26,7 @@
 #include <QString>
 #include <algorithm>
 #include <cassert>
+#include <iterator>
 #include <limits>
 #include <numeric>
 
@@ -33,6 +34,29 @@
 #include "logdata.h"
 #include "marks.h"
 #include "logfiltereddata.h"
+
+namespace {
+// Remove from the array what is in the other one (both are sorted)
+void subtract( SearchResultArray* lines, const SearchResultArray& others )
+{
+    if ( others.empty() )
+        return;
+
+    SearchResultArray result;
+    result.reserve( lines->size() );
+    std::set_difference( lines->begin(), lines->end(), others.begin(), others.end(),
+            std::back_inserter( result ) );
+    lines->swap( result );
+}
+
+void sortAndMakeUnique( SearchResultArray* lines )
+{
+    std::sort( lines->begin(), lines->end() );
+    lines->erase( std::unique( lines->begin(), lines->end(),
+                []( const MatchingLine& a, const MatchingLine& b )
+                { return a.lineNumber() == b.lineNumber(); } ), lines->end() );
+}
+}
 
 // Creates an empty set. It must be possible to display it without error.
 // FIXME
@@ -123,9 +147,101 @@ void LogFilteredData::clearSearch()
 {
     currentRegExp_ = QRegularExpression();
     matching_lines_.clear();
+    added_lines_.clear();
+    otherLines_.clear();
+    otherIndexes_.clear();
+    onlyAdded_.clear();
+    removed_lines_.clear();
+    ++resultsId_;
+    maxLengthAdded_   = 0;
     maxLength_        = 0;
     nbLinesProcessed_ = 0;
     invalidateCaches();
+}
+
+void LogFilteredData::addLines( const std::vector<qint64>& lines )
+{
+    const qint64 nb_lines = sourceLogData_->getNbLine();
+    SearchResultArray added;
+    for ( qint64 line : lines ) {
+        const OtherFileLine* other = otherLine( line );
+        if ( !other && ( line < 0 || line >= nb_lines ) )
+            continue;
+        added.push_back( MatchingLine( line ) );
+        maxLengthAdded_ = qMax( maxLengthAdded_, other ? untabify( other->text ).length() :
+                sourceLogData_->getLineLength( line ) );
+    }
+    sortAndMakeUnique( &added );
+    subtract( &removed_lines_, added );
+    added_lines_.insert( added_lines_.end(), added.begin(), added.end() );
+    sortAndMakeUnique( &added_lines_ );
+
+    mergeAddedLines();
+    invalidateCaches();
+}
+
+void LogFilteredData::removeLines( const std::vector<qint64>& lines )
+{
+    for ( qint64 line : lines ) {
+        removed_lines_.push_back( MatchingLine( line ) );
+        if ( marks_.isLineMarked( line ) )
+            deleteMark( line );
+    }
+    sortAndMakeUnique( &removed_lines_ );
+
+    subtract( &matching_lines_, removed_lines_ );
+    subtract( &added_lines_, removed_lines_ );
+    subtract( &onlyAdded_, removed_lines_ );
+    invalidateCaches();
+}
+
+std::vector<qint64> LogFilteredData::addOtherLines( const QList<OtherFileLine>& lines )
+{
+    std::vector<qint64> numbers;
+    for ( const OtherFileLine& line : lines ) {
+        const QString key = line.file + ":" + QString::number( line.line );
+        auto index = otherIndexes_.find( key );
+        if ( index == otherIndexes_.end() ) {
+            index = otherIndexes_.insert( key, static_cast<int>( otherLines_.size() ) );
+            otherLines_.push_back( line );
+        }
+        numbers.push_back( FIRST_OTHER_LINE + *index );
+    }
+    addLines( numbers );
+    return numbers;
+}
+
+const OtherFileLine* LogFilteredData::otherLine( qint64 line ) const
+{
+    const qint64 index = line - FIRST_OTHER_LINE;
+    return ( index >= 0 && index < static_cast<qint64>( otherLines_.size() ) ) ?
+        &otherLines_[index] : nullptr;
+}
+
+// (they are after all the lines of the log)
+bool LogFilteredData::hasOnlyOtherLines() const
+{
+    return !otherLines_.empty() && doGetNbLine() > 0 && isOtherLine( lineInFileOrder( 0 ) );
+}
+
+// (what is already merged is not added twice)
+void LogFilteredData::mergeAddedLines()
+{
+    if ( added_lines_.empty() )
+        return;
+
+    SearchResultArray new_lines;
+    std::set_difference( added_lines_.begin(), added_lines_.end(),
+            matching_lines_.begin(), matching_lines_.end(), std::back_inserter( new_lines ) );
+    onlyAdded_.insert( onlyAdded_.end(), new_lines.begin(), new_lines.end() );
+    std::sort( onlyAdded_.begin(), onlyAdded_.end() );
+
+    SearchResultArray merged;
+    merged.reserve( matching_lines_.size() + added_lines_.size() );
+    std::set_union( matching_lines_.begin(), matching_lines_.end(),
+            added_lines_.begin(), added_lines_.end(), std::back_inserter( merged ) );
+    matching_lines_.swap( merged );
+    maxLength_ = qMax( maxLength_, maxLengthAdded_ );
 }
 
 qint64 LogFilteredData::getMatchingLineNumber( int matchNum ) const
@@ -289,8 +405,14 @@ void LogFilteredData::handleSearchProgressed( int nbMatches, int progress, qint6
         << nbMatches << " progress=" << progress;
 
     // searchDone_ = true;
-    workerThread_.getSearchResult( &maxLength_, &matching_lines_, &nbLinesProcessed_ );
-    invalidateCaches();
+    // (this could be the end of a search which has been cleared since)
+    if ( !currentRegExp_.pattern().isEmpty() ) {
+        workerThread_.getSearchResult( &maxLength_, &matching_lines_, &nbLinesProcessed_ );
+        subtract( &matching_lines_, removed_lines_ );
+        onlyAdded_.clear();
+        mergeAddedLines();
+        invalidateCaches();
+    }
 
     emit searchProgressed( nbMatches, progress, initial_position );
 }
@@ -309,8 +431,10 @@ void LogFilteredData::setSortedByTime( bool sorted )
 
 LineTime LogFilteredData::getLineTime( int index ) const
 {
-    return lineTimes_ ? lineTimes_->find( findLogDataLine( index ) )
-        : LineTime{ false, false, 0 };
+    const qint64 line = findLogDataLine( index );
+    if ( const OtherFileLine* other = otherLine( line ) )
+        return other->time;
+    return lineTimes_ ? lineTimes_->find( line ) : LineTime{ false, false, 0 };
 }
 
 bool LogFilteredData::hasConvertedTimes() const
@@ -326,7 +450,8 @@ std::vector<qint64> LogFilteredData::getAllLines() const
     std::vector<qint64> lines;
     lines.reserve( filteredItemsCache_.size() );
     for ( const FilteredItem& item : filteredItemsCache_ )
-        lines.push_back( item.lineNumber() );
+        if ( !isOtherLine( item.lineNumber() ) )
+            lines.push_back( item.lineNumber() );
     return lines;
 }
 
@@ -343,16 +468,23 @@ void LogFilteredData::updateOrder() const
     orderDirty_ = false;
     order_.clear();
     ranks_.clear();
-    if ( !sortedByTime_ || !lineTimes_ )
+    if ( !sortedByTime_ || !hasLineTimes() )
         return;
 
     // Lines without a time are at the end
     const qint64 nb_lines = doGetNbLine();
     std::vector<qint64> times( nb_lines, std::numeric_limits<qint64>::max() );
-    auto item = lineTimes_->items().begin();
-    const auto end = lineTimes_->items().end();
-    for ( qint64 i = 0; i < nb_lines && item != end; ++i ) {
+    static const std::vector<LineTimes::Item> NOTHING;
+    const auto& items = lineTimes_ ? lineTimes_->items() : NOTHING;
+    auto item = items.begin();
+    const auto end = items.end();
+    for ( qint64 i = 0; i < nb_lines; ++i ) {
         const qint64 line = lineInFileOrder( i );
+        if ( const OtherFileLine* other = otherLine( line ) ) {
+            if ( other->time.valid )
+                times[i] = other->time.wall;
+            continue;
+        }
         while ( item != end && item->line < line )
             ++item;
         if ( item != end && item->line == line && item->time.valid )
@@ -451,6 +583,8 @@ LineNumber LogFilteredData::findFilteredLine( LineNumber lineNum ) const
 QString LogFilteredData::doGetLineString( qint64 lineNum ) const
 {
     qint64 line = findLogDataLine( lineNum );
+    if ( const OtherFileLine* other = otherLine( line ) )
+        return other->text;
 
     QString string = sourceLogData_->getLineString( line );
     return string;
@@ -460,6 +594,8 @@ QString LogFilteredData::doGetLineString( qint64 lineNum ) const
 QString LogFilteredData::doGetExpandedLineString( qint64 lineNum ) const
 {
     qint64 line = findLogDataLine( lineNum );
+    if ( const OtherFileLine* other = otherLine( line ) )
+        return untabify( other->text );
 
     QString string = sourceLogData_->getExpandedLineString( line );
     return string;
@@ -527,8 +663,7 @@ int LogFilteredData::doGetMaxLength() const
 // Implementation of the virtual function.
 int LogFilteredData::doGetLineLength( qint64 lineNum ) const
 {
-    qint64 line = findLogDataLine( lineNum );
-    return sourceLogData_->getExpandedLineString( line ).length();
+    return doGetExpandedLineString( lineNum ).length();
 }
 
 void LogFilteredData::doSetDisplayEncoding( Encoding encoding )

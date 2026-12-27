@@ -36,6 +36,8 @@ SOURCES += \
     src/gzip.cpp \
     src/keywordhighlighter.cpp \
     src/keywordlist.cpp \
+    src/keywordsuggestion.cpp \
+    src/repetitiontopic.cpp \
     src/keywordpanel.cpp \
     src/timediff.cpp \
     src/timediffdialog.cpp \
@@ -96,11 +98,14 @@ HEADERS += \
     src/gzip.h \
     src/keywordhighlighter.h \
     src/keywordlist.h \
+    src/keywordsuggestion.h \
+    src/repetitiontopic.h \
     src/keywordpanel.h \
     src/timediff.h \
     src/timediffdialog.h \
     src/lineclock.h \
     src/linetimes.h \
+    src/logsection.h \
     src/logclock.h \
     src/repetition.h \
     src/scenariolist.h \

@@ -195,7 +195,7 @@ void MainWindow::reloadSession()
     int current_file_index = -1;
 
     for ( auto open_file: session_->restore(
-               []() { return new CrawlerWidget(); },
+               [this]() { return createCrawlerWidget(); },
                &current_file_index ) )
     {
         QString file_name = { open_file.first.c_str() };
@@ -452,6 +452,18 @@ void MainWindow::createKeywordPanel()
     keywordDock_->setWidget( keywordPanel_ );
     keywordDock_->toggleViewAction()->setText( tr( "&Keywords" ) );
     addDockWidget( Qt::RightDockWidgetArea, keywordDock_ );
+}
+
+CrawlerWidget* MainWindow::createCrawlerWidget()
+{
+    auto crawler = new CrawlerWidget;
+    // (not only from the current tab: the AI can answer after the user has changed it)
+    connect( crawler, &CrawlerWidget::keywordsSuggested, this,
+            [this]( const QList<Keyword>& keywords ) {
+                keywordDock_->show();
+                keywordPanel_->addKeywords( keywords );
+            } );
+    return crawler;
 }
 
 void MainWindow::searchKeywords( const QString& pattern,
@@ -923,7 +935,7 @@ bool MainWindow::loadFile( const QString& fileName )
     try {
         CrawlerWidget* crawler_widget = dynamic_cast<CrawlerWidget*>(
                 session_->open( fileName.toStdString(),
-                    []() { return new CrawlerWidget(); } ) );
+                    [this]() { return createCrawlerWidget(); } ) );
         assert( crawler_widget );
 
         // We won't show the widget until the file is fully loaded

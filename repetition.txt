@@ -1,0 +1,6 @@
+Topics of the Repetitions button, one per line, as name and regular expression (case is ignored). USB, Vibrator and All are always available, a line named Vibrator replaces the built-in one.
+Battery|batter|charger|charging|fuelgauge|sec_bat|max77705_(chg|fg)
+Audio|audio|\bAHAL\b
+Wi-Fi|wifi|wlan|wpa_supplicant|cnss
+Bluetooth|bluetooth|\bbt_
+Thermal|thermal|tsens|cooling

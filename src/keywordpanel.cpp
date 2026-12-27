@@ -53,6 +53,11 @@ namespace {
     const QColor COLORS[KeywordPanel::MAX_CHECKED] = {
         QColor( 0x7c, 0xc4, 0xff ), QColor( 0x86, 0xdc, 0x86 ), QColor( 0xff, 0xb0, 0x5c ),
         QColor( 0xff, 0x9c, 0xd0 ), QColor( 0xc4, 0xa6, 0xff ),
+        QColor( 0x5f, 0xe0, 0xd8 ), QColor( 0xb8, 0xe0, 0x4a ), QColor( 0xd8, 0xc4, 0x8a ),
+        QColor( 0x9f, 0xb0, 0xff ), QColor( 0xe5, 0x8c, 0xf0 ), QColor( 0xc0, 0xc0, 0xc0 ),
+        QColor( 0xff, 0xc4, 0xb0 ), QColor( 0x4a, 0xa8, 0xc8 ), QColor( 0xc8, 0x9a, 0x6a ),
+        QColor( 0xb0, 0x90, 0xa8 ), QColor( 0xb4, 0xf5, 0xd0 ), QColor( 0xdc, 0xd0, 0xff ),
+        QColor( 0x8f, 0xa8, 0xb8 ), QColor( 0x9c, 0xac, 0x58 ), QColor( 0x58, 0xb8, 0x90 ),
     };
 
     // A log opened by mistake could be huge
@@ -504,6 +509,34 @@ void KeywordPanel::addKeyword()
     commentEdit_->setFocus();
     setModified( true );
     showMessage( tr( "Added" ) );
+}
+
+int KeywordPanel::addKeywords( const QList<Keyword>& keywords )
+{
+    QStringList patterns;
+    for ( int i = 0; i < tree_->topLevelItemCount(); ++i )
+        patterns << tree_->topLevelItem( i )->text( PATTERN );
+
+    int nb_added = 0;
+    for ( const Keyword& keyword : keywords ) {
+        if ( patterns.contains( keyword.pattern ) )
+            continue;
+        patterns << keyword.pattern;
+        appendItem( keyword );
+        auto item = tree_->topLevelItem( tree_->topLevelItemCount() - 1 );
+        if ( nb_added++ == 0 ) {
+            tree_->setCurrentItem( item );
+            tree_->scrollToItem( item, QAbstractItemView::PositionAtTop );
+        }
+        item->setSelected( true );
+    }
+
+    if ( nb_added > 0 )
+        setModified( true );
+    const int nb_known = keywords.size() - nb_added;
+    showMessage( tr( "%1 keywords added" ).arg( nb_added )
+            + ( nb_known == 0 ? QString() : tr( ", %1 already in the list" ).arg( nb_known ) ) );
+    return nb_added;
 }
 
 void KeywordPanel::removeSelected()

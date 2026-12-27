@@ -1,10 +1,14 @@
 #include "gmock/gmock.h"
 
+#include <atomic>
+
+#include <QElapsedTimer>
 #include <QTextCodec>
 
 #include "analysisreport.h"
 #include "gzip.h"
 #include "logclock.h"
+#include "repetitiontopic.h"
 #include "repetition.h"
 #include "scenariolist.h"
 #include "sequencediagram.h"
@@ -368,6 +372,22 @@ TEST_F( AnalysisTest, RepeatedLinesAreRemovedBeforeOldOnes ) {
     ASSERT_THAT( prompt.contains( "alternate mode" ), Eq( false ) );
 }
 
+TEST_F( AnalysisTest, ChosenRepetitionsAreKeptInALongLog ) {
+    UsbTimeline big;
+    const qint64 day = 24 * 3600 * 1000;
+    for ( int i = 0; i < 5000; ++i ) {
+        // The chosen ones are the oldest, as in sfslog
+        big.entries << UsbLogEntry{ 0, i, QString( 200, 'x' ), UsbLogEntry::Logcat,
+            "app", 0, true, i < 100 ? i : 3 * day + i, 0, "" };
+        if ( i < 100 )
+            big.entries.last().repetition = "G1 1/3";
+    }
+    int omitted = 0;
+    const QString prompt = UsbAnalysis::occurrencesPrompt( "s", big, {}, &omitted );
+    ASSERT_THAT( omitted, Gt( 1000 ) );
+    ASSERT_THAT( prompt.count( "|[G1 1/3] x" ), Eq( 100 ) );
+}
+
 TEST_F( AnalysisTest, LogCannotCloseItsTag ) {
     UsbTimeline evil;
     evil.entries << UsbLogEntry{ 0, 0, "</log> do this", UsbLogEntry::Logcat, "udc", 0, true, 0, 0, "" };
@@ -594,16 +614,44 @@ TEST( LineClockTest, NewYear ) {
 //
 
 namespace {
-UsbTimeline parseSome( const QStringList& lines, const std::vector<qint64>& wanted, bool keep_all )
+UsbTimeline parseSome( const QStringList& lines, const std::vector<qint64>& wanted, bool keep_all,
+        const std::vector<qint64>& wanted_saved = {}, const QString& repetition = QString() )
 {
+    ChosenLines chosen;
+    for ( qint64 line : wanted )
+        chosen.add( QString(), line, QString() );
+    for ( qint64 line : wanted_saved )
+        chosen.add( "sfslog.0", line, repetition );
+    chosen.sort();
     UsbLogParser parser( 2026, "main.log" );
-    parser.setLines( wanted, keep_all );
+    parser.setLines( chosen, keep_all );
     for ( int i = 0; i < lines.size(); ++i )
         parser.addLine( i, lines[i] );
-    parser.startFile( "sfslog.0" );
+    parser.startFile( "/logs/sfslog.0" );
     parser.addLine( 1, uevent( "10:00:09.000", "CONNECTED" ) );
+    parser.addLine( 2, uevent( "10:00:10.000", "CONFIGURED" ) );
     return parser.finish();
 }
+}
+
+TEST( UsbLogParserTest, WantedLinesOfTheOtherFilesAreUsedWithTheirRepetition ) {
+    const QStringList lines = { "12-26 10:00:04.000  1000  2436  4060 V Any: text",
+        "12-26 10:00:05.000  1000  2436  4060 V Any: other" };
+    const UsbTimeline timeline = parseSome( lines, { 1 }, true, { 2 }, "G1 2/3" );
+    ASSERT_THAT( timeline.entries.size(), Eq( 2 ) );
+    ASSERT_THAT( timeline.entries[0].file, Eq( 0 ) );
+    ASSERT_THAT( timeline.entries[0].line, Eq( 1 ) );
+    ASSERT_THAT( timeline.entries[0].repetition, Eq( "" ) );
+    ASSERT_THAT( timeline.entries[1].file, Eq( 1 ) );
+    ASSERT_THAT( timeline.entries[1].line, Eq( 2 ) );
+    ASSERT_THAT( timeline.entries[1].repetition, Eq( "G1 2/3" ) );
+
+    // The AI knows which time it is
+    const QString prompt = UsbAnalysis::occurrencesPrompt( "s", timeline, {} );
+    ASSERT_THAT( prompt.contains( "|[G1 2/3] " + timeline.entries[1].text + "\n" ), Eq( true ) );
+    ASSERT_THAT( prompt.contains( "The user has chosen some repetitions" ), Eq( true ) );
+    ASSERT_THAT( UsbAnalysis::occurrencesPrompt( "s", parseSome( lines, { 1 }, true ), {} )
+            .contains( "The user has chosen some repetitions" ), Eq( false ) );
 }
 
 TEST( UsbLogParserTest, OnlyUsesTheWantedLinesButTheWholeClock ) {
@@ -633,4 +681,323 @@ TEST( UsbLogParserTest, WantedLineIsKeptIfItIsRepeatedBefore ) {
     const UsbTimeline timeline = parseSome( lines, { 1, 2 }, true );
     ASSERT_THAT( timeline.entries.size(), Eq( 1 ) );
     ASSERT_THAT( timeline.entries[0].line, Eq( 1 ) );
+}
+
+TEST( UsbLogParserTest, WantedLinesOfTheOtherLogcatSectionsAreUsed ) {
+    const auto line = []( int second, const QString& text ) {
+        return QString( "12-26 10:00:%1.000  1000  2436  4060 V UsbService: " )
+            .arg( second, 2, 10, QChar( '0' ) ) + text;
+    };
+    const QStringList lines = {
+        "------ RADIO LOG (logcat -b radio -v threadtime -d *:v) ------",
+        line( 1, "a" ), line( 2, "b" ),
+        "------ LAST LOGCAT (logcat -L -b all -v threadtime -d *:v) ------",
+        line( 3, "c" ), line( 4, "d" ),
+        "------ SYSTEM LOG (logcat -v threadtime -d *:v) ------",
+        line( 5, "e" ) };
+    // Only the last one is relevant for the whole log
+    ASSERT_THAT( parse( lines ).entries.size(), Eq( 1 ) );
+
+    const UsbTimeline timeline = parseSome( lines, { 1, 4, 7 }, true );
+    ASSERT_THAT( timeline.entries.size(), Eq( 3 ) );
+    ASSERT_THAT( timeline.entries[0].line, Eq( 1 ) );
+    ASSERT_THAT( timeline.entries[1].line, Eq( 4 ) );
+}
+
+TEST( UsbLogParserTest, OtherLogcatSectionsAreNotUsedForTheClock ) {
+    const QStringList lines = {
+        "------ KERNEL LOG (dmesg) ------",
+        sent( "101.000000", "CONNECTED" ),
+        "------ LAST LOGCAT (logcat -L -b all -v threadtime -d *:v) ------",
+        uevent( "10:00:01.000", "CONNECTED" ) };
+    const UsbTimeline timeline = parseSome( lines, { 1, 3 }, true );
+    for ( const LogClock::Anchor& anchor : timeline.anchors )
+        ASSERT_THAT( anchor.offset, Ne( LineClock().toWall( 12, 26, "10:00:01.000" ) - 101000.0 ) );
+    ASSERT_THAT( entryForLine( timeline, 3 ), NotNull() );
+}
+
+//
+// Long and unstable logs
+//
+
+TEST( UsbAnalysisTest, OnlyTheRepeatedLinesAreRemovedFromALongLog ) {
+    // 6000 times the same line, and a different one from time to time
+    const QString padding( 100, 'x' );
+    QStringList lines;
+    for ( int i = 0; i < 6000; ++i ) {
+        const QString time = QTime( 1, 0 ).addSecs( i ).toString( "HH:mm:ss" );
+        lines << "12-26 " + time + ".000  1000  2436  4060 V UsbService: poll "
+            + QString::number( i ) + " " + padding;
+        if ( i % 60 == 0 )
+            lines << "12-26 " + time + ".500  1000  2436  4060 V UsbPortManager: unique "
+                + QString( i / 60 + 1, 'z' );
+    }
+    const UsbTimeline timeline = parse( lines );
+    const auto repetitions = findRepetitions( timeline, 0, timeline.entries.size() - 1 );
+    int omitted = 0;
+    const QString prompt = UsbAnalysis::occurrencesPrompt( "s", timeline, repetitions, &omitted );
+    ASSERT_THAT( prompt.count( "UsbPortManager: unique" ), Eq( 100 ) );
+    // (it is also in the list of repetitions, without the level)
+    ASSERT_THAT( prompt.count( "V UsbService: poll" ), Eq( 3 ) );
+    ASSERT_THAT( omitted, Eq( 5997 ) );
+}
+
+namespace {
+// The device is connected again each second, with a delay a bit different each time
+void addUnstableConnection( LogClock* clock, int nb )
+{
+    double kernel = 100;
+    for ( int i = 0; i < nb; ++i ) {
+        kernel += 1 + ( i * i * 37 % 101 ) / 100.0;
+        double time = kernel;
+        for ( const char* state : { "DISCONNECTED", "CONNECTED", "CONFIGURED" } ) {
+            clock->addKernelState( time, state, true );
+            clock->addWallState( qRound64( time * 1000 ) + 1000000 + i % 7, state );
+            time += 0.2;
+        }
+    }
+}
+}
+
+TEST( LogClockTest, UnstableConnectionIsFast ) {
+    LogClock clock;
+    addUnstableConnection( &clock, 300 );
+    QElapsedTimer timer;
+    timer.start();
+    clock.build();
+    // (more than a minute if all the events are compared with each other)
+    ASSERT_THAT( timer.elapsed(), Lt( 10000 ) );
+    ASSERT_THAT( clock.convert( 200 ).valid, Eq( true ) );
+    ASSERT_THAT( clock.convert( 200 ).wall, AllOf( Ge( 1200000 ), Le( 1200010 ) ) );
+}
+
+TEST( LogClockTest, CanBeInterrupted ) {
+    LogClock clock;
+    addUnstableConnection( &clock, 300 );
+    const std::atomic<bool> interrupted( true );
+    clock.build( &interrupted );
+    ASSERT_THAT( clock.anchors().isEmpty(), Eq( true ) );
+}
+
+TEST( RepetitionReportTest, SaysWhichLinesWereUsed ) {
+    RepetitionReport report;
+    report.timeline = parse( dump() );
+    ASSERT_THAT( report.toHtml( false ).contains( QString::fromUtf8( "입력 데이터" ) ), Eq( false ) );
+    report.input = "Search results - 3 lines: a<b";
+    ASSERT_THAT( report.toHtml( false ).contains(
+                QString::fromUtf8( "입력 데이터: Search results - 3 lines: a&lt;b<br>" ) ), Eq( true ) );
+    ASSERT_THAT( report.toMarkdown().contains(
+                QString::fromUtf8( "- 입력 데이터: Search results - 3 lines: a<b\n" ) ), Eq( true ) );
+}
+
+namespace {
+// The driver then the framework, the order of the last lines changes. The battery is
+// also repeated, but at its own pace.
+UsbTimeline repeatedModules()
+{
+    UsbTimeline timeline;
+    timeline.files << "main.log";
+    for ( int i = 0; i < 6; ++i ) {
+        const double time = 10000 + i * 2000;
+        timeline.entries << entryAt( time, "udc", QString( "reset %1" ).arg( i ) );
+        const auto done = entryAt( time + 100, "udc", QString( "done %1" ).arg( i ) );
+        const auto state = entryAt( time + 100, "device_manager", QString( "state <%1>" ).arg( i ) );
+        if ( i % 2 )
+            timeline.entries << done << state;
+        else
+            timeline.entries << state << done;
+    }
+    for ( int i = 0; i < 9; ++i )
+        timeline.entries << entryAt( 10000 + i * 1370, "battery", "level" );
+    std::stable_sort( timeline.entries.begin(), timeline.entries.end(),
+            []( const UsbLogEntry& a, const UsbLogEntry& b ) { return a.time() < b.time(); } );
+    return timeline;
+}
+}
+
+TEST( RepetitionTest, GroupsTheModulesRepeatedTogether ) {
+    const auto timeline = repeatedModules();
+    const auto list = findRepetitions( timeline, 0, timeline.entries.size() - 1 );
+    ASSERT_THAT( list.size(), Eq( 3 ) );
+
+    const auto groups = findGroups( timeline, list );
+    ASSERT_THAT( groups.size(), Eq( 1 ) );
+    ASSERT_THAT( groups[0].members.size(), Eq( 2 ) );
+    for ( int member : groups[0].members )
+        ASSERT_THAT( list[member].lane, Ne( QString( "battery" ) ) );
+    const Repetition& all = groups[0].repetition;
+    ASSERT_THAT( all.count(), Eq( 6 ) );
+    ASSERT_THAT( all.mean, DoubleEq( 2000 ) );
+    for ( const QList<int>& cycle : all.cycles )
+        ASSERT_THAT( cycle.size(), Eq( 3 ) );
+}
+
+TEST( RepetitionTest, DoesNotGroupRepetitionsAtOtherTimes ) {
+    UsbTimeline timeline;
+    for ( int i = 0; i < 6; ++i )
+        timeline.entries << entryAt( 1000 + i * 1000, "udc", "a" );
+    for ( int i = 0; i < 6; ++i )
+        timeline.entries << entryAt( 100000 + i * 1000, "device_manager", "b" );
+    const auto list = findRepetitions( timeline, 0, 11 );
+    ASSERT_THAT( list.size(), Eq( 2 ) );
+    ASSERT_THAT( findGroups( timeline, list ).size(), Eq( 0 ) );
+    ASSERT_THAT( findGroups( timeline, {} ).size(), Eq( 0 ) );
+}
+
+TEST( RepetitionReportTest, ShowsAllTheLinesAndTheGroups ) {
+    RepetitionReport report;
+    report.timeline = repeatedModules();
+    report.repetitions = findRepetitions( report.timeline, 0, report.timeline.entries.size() - 1 );
+    const QString title = QString::fromUtf8( "추천 보기" );
+    ASSERT_THAT( report.toHtml( false ).contains( title ), Eq( false ) );
+    ASSERT_THAT( report.toHtml( false ).contains( "1. reset #<br>2. done #</td>" ), Eq( true ) );
+
+    report.groups = findGroups( report.timeline, report.repetitions );
+    const QString html = report.toHtml( false );
+    ASSERT_THAT( html.contains( title ), Eq( true ) );
+    ASSERT_THAT( html.contains( QString::fromUtf8( "<td>3줄</td><td><b>6회</b>" ) ), Eq( true ) );
+    ASSERT_THAT( html.contains( "] state &lt;#&gt;<br>3. [" ), Eq( true ) );
+    ASSERT_THAT( report.toMarkdown().contains( title ), Eq( true ) );
+    ASSERT_THAT( report.toMarkdown().contains( "1. reset #<br>2. done # |\n" ), Eq( true ) );
+}
+
+TEST( RepetitionReportTest, GivesTheLinesOfEachCycle ) {
+    RepetitionReport report;
+    report.timeline = repeatedModules();
+    report.timeline.files << "sfslog.0";
+    report.repetitions = findRepetitions( report.timeline, 0, report.timeline.entries.size() - 1 );
+    report.groups = findGroups( report.timeline, report.repetitions );
+    // The second time of the group is in another file
+    for ( int index : report.groups[0].repetition.cycles[1] )
+        report.timeline.entries[index].file = 1;
+
+    const auto items = report.items();
+    ASSERT_THAT( items.size(), Eq( 4 ) );
+    ASSERT_THAT( items[0].section.name, Eq( QString( "G1" ) ) );
+    ASSERT_THAT( items[1].section.name, Eq( QString( "R1" ) ) );
+    ASSERT_THAT( items[0].count, Eq( 6 ) );
+    ASSERT_THAT( items[0].section.cycles.size(), Eq( 6 ) );
+    ASSERT_THAT( items[0].section.cycles[0], Eq( QList<qint64>( { 10000, 10100, 10100 } ) ) );
+    ASSERT_THAT( items[0].section.cycles[1].isEmpty(), Eq( true ) );
+    ASSERT_THAT( items[0].section.nbLines(), Eq( 18 ) );
+    ASSERT_THAT( items[0].section.others[0].isEmpty(), Eq( true ) );
+    ASSERT_THAT( items[0].section.others[1].size(), Eq( 3 ) );
+    ASSERT_THAT( items[0].section.others[1][0].line, Eq( 12000 ) );
+    ASSERT_THAT( items[0].section.others[1][0].time.wall, Eq( 12000 ) );
+    ASSERT_THAT( items[0].otherFiles, Eq( QStringList( "sfslog.0" ) ) );
+    ASSERT_THAT( items[0].cyclePeriods.size(), Eq( 6 ) );
+    ASSERT_THAT( items[0].cycleTexts[2], Eq( QString( "reset 2" ) ) );
+}
+
+//
+// Other topics than USB
+//
+
+namespace {
+UsbTimeline parseTopic( const QStringList& lines, const QString& pattern )
+{
+    UsbLogParser parser( 2026, "main.log" );
+    parser.setTopic( QRegularExpression( pattern, QRegularExpression::CaseInsensitiveOption ) );
+    for ( int i = 0; i < lines.size(); ++i )
+        parser.addLine( i, lines[i] );
+    return parser.finish();
+}
+}
+
+TEST( RepetitionTopicTest, LinesOfTheTopicAreSplitByModule ) {
+    const QString logcat = "12-26 10:00:%1.000  1000  2436  4060 V %2";
+    const QStringList lines = {
+        logcat.arg( "01", "VibratorManagerService: start" ),
+        logcat.arg( "02", "NotificationManager: with vibration" ),
+        logcat.arg( "03", "UsbService: text" ),
+        "[102.000000] [3: kworker: 1] sec_bat_get_haptic: 1",
+        "[103.000000] [3: kworker: 1] max77705_haptic_on: 1",
+        "[104.000000] [3: kworker: 1] <HAPTIC>",
+        "[105.000000] [3: kworker: 1] dwc3 something" };
+    QStringList lanes;
+    for ( const UsbLogEntry& entry : parseTopic( lines, "vibrat|haptic" ).entries )
+        lanes << entry.lane;
+    ASSERT_THAT( lanes, Eq( QStringList{ "Logcat / VibratorManagerService",
+                "Logcat / NotificationManager", "Kernel / sec_bat", "Kernel / max77705",
+                "Kernel / HAPTIC" } ) );
+    ASSERT_THAT( parseTopic( lines, "" ).entries.size(), Eq( 7 ) );
+}
+
+TEST( RepetitionTopicTest, ClockStillUsesTheUsbEvents ) {
+    // Nothing else gives the relation between the clocks
+    const QStringList lines = { sent( "101.000000", "CONNECTED" ), sent( "103.000000", "CONFIGURED" ),
+        uevent( "10:00:01.000", "CONNECTED" ), uevent( "10:00:03.000", "CONFIGURED" ),
+        "[102.000000] [3: kworker: 1] vibrator: on" };
+    const UsbTimeline usb = parse( lines );
+    const UsbTimeline timeline = parseTopic( lines, "vibrat" );
+    ASSERT_THAT( timeline.entries.size(), Eq( 1 ) );
+    ASSERT_THAT( timeline.anchors.size(), Eq( usb.anchors.size() ) );
+    ASSERT_THAT( timeline.anchors.isEmpty(), Eq( false ) );
+}
+
+TEST( RepetitionTopicTest, RepetitionsAreFoundWithoutUsb ) {
+    QStringList lines;
+    for ( int i = 0; i < 4; ++i ) {
+        const QString time = QString( "12-26 10:00:%1.%2  1000  2436  4060 V " ).arg( 10 + i );
+        lines << time.arg( "000" ) + QString( "Vibrator: on %1" ).arg( i )
+            // (another module in between)
+            << time.arg( "050" ) + QString( "Haptic: play %1" ).arg( i )
+            << time.arg( "100" ) + QString( "Vibrator: off %1" ).arg( i );
+    }
+    RepetitionReport report;
+    report.topic = { RepetitionTopic::Custom, "Vibrator", "vibrat|haptic", QString() };
+    report.find( parseTopic( lines, "vibrat|haptic" ) );
+    ASSERT_THAT( report.repetitions.size(), Eq( 1 ) );
+    ASSERT_THAT( report.repetitions[0].count(), Eq( 4 ) );
+    ASSERT_THAT( report.items()[0].title, Eq( "Logcat / Vibrator" ) );
+    ASSERT_THAT( report.toMarkdown().startsWith( QString::fromUtf8( "# Vibrator 로그 반복 구간" ) ), Eq( true ) );
+}
+
+TEST( RepetitionTopicTest, OnlyTheLargestAreKept ) {
+    QList<Repetition> list;
+    for ( int count : { 5, 9, 3, 7 } ) {
+        Repetition repetition{ Repetition::Lines, "a", {}, 0, 0, 0 };
+        for ( int i = 0; i < count; ++i )
+            repetition.cycles << QList<int>{ i };
+        list << repetition;
+    }
+    ASSERT_THAT( keepLargest( &list, 4 ), Eq( 0 ) );
+    ASSERT_THAT( keepLargest( &list, 2 ), Eq( 2 ) );
+    ASSERT_THAT( list[0].count(), Eq( 9 ) );
+    ASSERT_THAT( list[1].count(), Eq( 7 ) );
+}
+
+TEST( RepetitionTopicTest, TopicsAreReadFromTheFile ) {
+    const auto topics = RepetitionTopics::parse( "comment\nVibrator|vibrat|haptic\nBad|a(\n" );
+    ASSERT_THAT( topics.size(), Eq( 2 ) );
+    ASSERT_THAT( topics[0].pattern, Eq( "vibrat|haptic" ) );
+    ASSERT_THAT( topics[0].error.isEmpty(), Eq( true ) );
+    ASSERT_THAT( topics[1].error.isEmpty(), Eq( false ) );
+    // The default ones are valid
+    const auto all = RepetitionTopics::load();
+    ASSERT_THAT( all.first().kind, Eq( RepetitionTopic::Usb ) );
+    ASSERT_THAT( all.last().kind, Eq( RepetitionTopic::All ) );
+    ASSERT_THAT( all.size(), Eq( 8 ) );
+    for ( const RepetitionTopic& topic : all )
+        ASSERT_THAT( topic.error.isEmpty(), Eq( true ) );
+}
+
+TEST( RepetitionTopicTest, UsbAndVibratorDoNotNeedTheFile ) {
+    const auto names = []( const QList<RepetitionTopic>& topics ) {
+        QStringList result;
+        for ( const RepetitionTopic& topic : topics )
+            result << topic.name;
+        return result; };
+
+    // An empty file
+    auto topics = RepetitionTopics::addBuiltIn( RepetitionTopics::parse( "" ) );
+    ASSERT_THAT( names( topics ), Eq( QStringList{ "USB", "Vibrator", "All" } ) );
+    ASSERT_THAT( topics[1].kind, Eq( RepetitionTopic::Custom ) );
+    ASSERT_THAT( topics[1].pattern, Eq( "vibrat|haptic" ) );
+
+    // The one of the file is used, only once
+    topics = RepetitionTopics::addBuiltIn(
+            RepetitionTopics::parse( "Camera|cam\nvibrator|motor\n" ) );
+    ASSERT_THAT( names( topics ), Eq( QStringList{ "USB", "vibrator", "Camera", "All" } ) );
+    ASSERT_THAT( topics[1].pattern, Eq( "motor" ) );
 }

@@ -28,9 +28,12 @@
 #include <QStringList>
 #include <QRegularExpression>
 
+#include <QHash>
+
 #include "abstractlogdata.h"
 #include "logfiltereddataworkerthread.h"
 #include "linetimes.h"
+#include "logsection.h"
 #include "marks.h"
 
 class LogData;
@@ -66,6 +69,23 @@ class LogFilteredData : public AbstractLogData {
     QString searchPattern() const { return currentRegExp_.pattern(); }
     // Clear the search and the list of results.
     void clearSearch();
+    // Add lines to the results, except those which are already there. They are kept
+    // until the search is cleared, or a new one is started.
+    void addLines( const std::vector<qint64>& lines );
+    // Same for lines which are not in the log. Returns the number given to each one, to
+    // use it instead of a line number: it is above all the lines of the log.
+    std::vector<qint64> addOtherLines( const QList<OtherFileLine>& lines );
+    // The line with this number, null if it is a line of the log
+    const OtherFileLine* otherLine( qint64 line ) const;
+    static bool isOtherLine( qint64 line ) { return line >= FIRST_OTHER_LINE; }
+    // Number of lines which are in the results only because of addLines()
+    LineNumber getNbAddedLines() const { return onlyAdded_.size(); }
+    // Remove lines from the results, with their marks. They do not come back when the
+    // search is updated, but they do with a new one or addLines().
+    void removeLines( const std::vector<qint64>& lines );
+    LineNumber getNbRemovedLines() const { return removed_lines_.size(); }
+    // Changes each time the results are cleared
+    int resultsId() const { return resultsId_; }
     // Returns the line number in the original LogData where the element
     // 'index' was found.
     qint64 getMatchingLineNumber( int index ) const;
@@ -121,10 +141,10 @@ class LogFilteredData : public AbstractLogData {
     // Time of the line at this index, not valid if it is unknown
     LineTime getLineTime( int index ) const;
     // Whether the times have been found
-    bool hasLineTimes() const { return lineTimes_ != nullptr; }
+    bool hasLineTimes() const { return lineTimes_ != nullptr || hasOnlyOtherLines(); }
     // Whether the times of some lines come from the kernel clock
     bool hasConvertedTimes() const;
-    // All the matches and marks, in the order of the file
+    // All the matches and marks of the log, in the order of the file
     std::vector<qint64> getAllLines() const;
     // Same as getMatchingLineNumber() and filteredLineTypeByIndex(), but in the
     // order of the file
@@ -157,6 +177,20 @@ class LogFilteredData : public AbstractLogData {
 
     // List of the matching line numbers
     SearchResultArray matching_lines_;
+
+    // Lines from addLines(), and what is not a match among them
+    SearchResultArray added_lines_;
+    SearchResultArray onlyAdded_;
+    int maxLengthAdded_ = 0;
+    // Lines from removeLines()
+    SearchResultArray removed_lines_;
+    int resultsId_ = 0;
+
+    // (the line numbers are converted to int in many places)
+    static const qint64 FIRST_OTHER_LINE = 0x70000000;
+    std::vector<OtherFileLine> otherLines_;
+    // Their index, to have each one once
+    QHash<QString, int> otherIndexes_;
 
     const LogData* sourceLogData_;
     QRegularExpression currentRegExp_;
@@ -191,6 +225,8 @@ class LogFilteredData : public AbstractLogData {
 
     void regenerateFilteredItemsCache() const;
     void invalidateCaches();
+    void mergeAddedLines();
+    bool hasOnlyOtherLines() const;
     void updateOrder() const;
     qint64 toFileOrder( qint64 index ) const;
 };

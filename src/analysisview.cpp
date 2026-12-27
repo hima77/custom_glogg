@@ -20,13 +20,20 @@
 
 #include <cmath>
 
+#include <QAction>
 #include <QDesktopServices>
 #include <QHBoxLayout>
+#include <QHeaderView>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QScrollBar>
+#include <QSet>
+#include <QSignalBlocker>
+#include <QSplitter>
+#include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -221,22 +228,245 @@ AnalysisWindow::AnalysisWindow( Content content,
 // RepetitionWindow
 //
 
+namespace {
+const int SORT_ROLE = Qt::UserRole;
+
+class RepetitionRow : public QTreeWidgetItem
+{
+  public:
+    using QTreeWidgetItem::QTreeWidgetItem;
+
+    bool operator<( const QTreeWidgetItem& other ) const override
+    {
+        const int column = treeWidget()->header()->sortIndicatorSection();
+        const QVariant value = data( column, SORT_ROLE );
+        if ( value.isValid() )
+            return value.toInt() < other.data( column, SORT_ROLE ).toInt();
+        // (a converted time starts with this character)
+        const auto key = [column]( const QTreeWidgetItem& item ) {
+            return item.text( column ).remove( QChar( 0x2248 ) ); };
+        return key( *this ) < key( other );
+    }
+};
+}
+
 RepetitionWindow::RepetitionWindow( const RepetitionReport& report,
         const QString& directory, QWidget* parent ) : QDialog( parent )
 {
     setAttribute( Qt::WA_DeleteOnClose );
     setWindowFlags( Qt::Window );
-    setWindowTitle( tr( "Repetitions" ) );
+    setWindowTitle( tr( "Repetitions - %1" ).arg( report.topic.name ) );
 
     auto browser = new ReportBrowser( report.toHtml( true ) );
     connect( browser, SIGNAL( lineRequested( qint64 ) ),
             this, SIGNAL( lineRequested( qint64 ) ) );
 
+    // List of what can be displayed in the search results
+    items_ = report.items();
+    list_ = new QTreeWidget;
+    list_->setObjectName( "repetitionList" );
+    list_->setUniformRowHeights( true );
+    list_->setSelectionMode( QAbstractItemView::ExtendedSelection );
+    list_->setHeaderLabels( { "#", tr( "Lines" ), tr( "Times" ), tr( "Other file" ), tr( "Period" ),
+            tr( "Modules" ), tr( "First line" ) } );
+    for ( const RepetitionReport::Item& item : items_ ) {
+        const int nb_lines = item.section.nbLines();
+        auto row = new RepetitionRow( list_, { item.section.name, QString::number( nb_lines ),
+                QString::number( item.count ), item.otherFiles.join( ", " ), item.period, item.title, item.patterns.value( 0 ) } );
+        for ( int column = 0; column < list_->columnCount(); ++column )
+            row->setToolTip( column, item.patterns.join( "\n" ) );
+        row->setData( 0, SORT_ROLE, rows_.size() );
+        row->setData( 1, SORT_ROLE, nb_lines );
+        row->setData( 2, SORT_ROLE, item.count );
+        rows_ << row;
+        // The state of the row is the one of its children
+        row->setFlags( row->flags() | Qt::ItemIsUserCheckable | Qt::ItemIsAutoTristate );
+        for ( int i = 0; i < item.count; ++i ) {
+            const LogSection& section = item.section;
+            QStringList files;
+            for ( const OtherFileLine& line : section.others[i] )
+                if ( !files.contains( line.file ) )
+                    files << line.file;
+            auto cycle = new QTreeWidgetItem( row, {
+                    QString( "%1/%2" ).arg( i + 1 ).arg( item.count ),
+                    QString::number( section.cycles[i].size() + section.others[i].size() ),
+                    QString(), files.join( ", " ), item.cyclePeriods[i], QString(),
+                    item.cycleTexts[i] } );
+            cycle->setToolTip( 6, item.cycleTexts[i] );
+            cycle->setFlags( cycle->flags() | Qt::ItemIsUserCheckable );
+            cycle->setCheckState( 0, Qt::Checked );
+        }
+    }
+    for ( int column = 0; column < list_->columnCount() - 1; ++column )
+        list_->resizeColumnToContents( column );
+    // (for the children)
+    list_->setColumnWidth( 0, qMax( list_->columnWidth( 0 ), list_->fontMetrics().height() * 7 ) );
+    list_->setColumnWidth( 5, qMin( list_->columnWidth( 5 ), 400 ) );
+    list_->setToolTip( tr( "Expand a row to choose only some of its repetitions" ) );
+
+    list_->header()->setSectionsClickable( true );
+    list_->header()->setSortIndicatorShown( true );
+    list_->header()->setSortIndicator( 0, Qt::AscendingOrder );
+    connect( list_->header(), &QHeaderView::sectionClicked, this,
+            [this]( int column ) { sortBy( column ); } );
+
+    auto check_action = new QAction( tr( "Check the selected rows" ), list_ );
+    check_action->setObjectName( "repetitionCheck" );
+    auto uncheck_action = new QAction( tr( "Uncheck the selected rows" ), list_ );
+    uncheck_action->setObjectName( "repetitionUncheck" );
+    auto only_action = new QAction( tr( "Check only the selected rows" ), list_ );
+    only_action->setObjectName( "repetitionOnly" );
+    connect( check_action, &QAction::triggered, this, [this] { checkSelected( true ); } );
+    connect( uncheck_action, &QAction::triggered, this, [this] { checkSelected( false ); } );
+    connect( only_action, &QAction::triggered, this, [this] {
+        checkAll( false );
+        checkSelected( true );
+    } );
+    list_->addActions( { check_action, uncheck_action, only_action } );
+    list_->setContextMenuPolicy( Qt::ActionsContextMenu );
+
+    auto all = new QPushButton( tr( "Check all" ) );
+    all->setObjectName( "repetitionAll" );
+    auto none = new QPushButton( tr( "Uncheck all" ) );
+    none->setObjectName( "repetitionNone" );
+    selectionLabel_ = new QLabel;
+    selectionLabel_->setObjectName( "repetitionStatus" );
+    auto keep = new QRadioButton( tr( "Keep the current results" ) );
+    keep->setObjectName( "repetitionKeep" );
+    keep->setToolTip( tr( "The lines which are already in the search results are not added twice" ) );
+    auto replace = new QRadioButton( tr( "Clear them first" ) );
+    replace->setObjectName( "repetitionReplace" );
+    keep->setChecked( true );
+    addButton_ = new QPushButton( tr( "Add to search results" ) );
+    addButton_->setObjectName( "repetitionAdd" );
+    for ( QPushButton* button : { all, none, addButton_ } )
+        button->setAutoDefault( false );
+
+    selectionTimer_.setSingleShot( true );
+    connect( &selectionTimer_, &QTimer::timeout, this, [this] { updateSelection(); } );
+    connect( list_, &QTreeWidget::itemChanged, this, [this] { selectionTimer_.start( 0 ); } );
+    connect( all, &QPushButton::clicked, this, [this] { checkAll( true ); } );
+    connect( none, &QPushButton::clicked, this, [this] { checkAll( false ); } );
+    connect( addButton_, &QPushButton::clicked, this, [this, keep] {
+        emit sectionsRequested( checkedSections(), keep->isChecked() );
+        selectionLabel_->setText( tr( "Added to the search results" ) );
+    } );
+
+    auto list_buttons = new QHBoxLayout;
+    list_buttons->addWidget( all );
+    list_buttons->addWidget( none );
+    list_buttons->addWidget( selectionLabel_, 1 );
+    list_buttons->addWidget( keep );
+    list_buttons->addWidget( replace );
+    list_buttons->addWidget( addButton_ );
+    auto list_layout = new QVBoxLayout;
+    list_layout->setContentsMargins( 0, 0, 0, 0 );
+    list_layout->addWidget( list_, 1 );
+    list_layout->addLayout( list_buttons );
+    auto list_pane = new QWidget;
+    list_pane->setLayout( list_layout );
+
+    auto splitter = new QSplitter( Qt::Vertical );
+    splitter->setChildrenCollapsible( false );
+    splitter->addWidget( list_pane );
+    splitter->addWidget( browser );
+    splitter->setStretchFactor( 0, 2 );
+    splitter->setStretchFactor( 1, 3 );
+
     auto buttons = new QHBoxLayout;
     addFolderButtons( this, buttons, directory );
     auto layout = new QVBoxLayout;
     layout->addLayout( buttons );
-    layout->addWidget( browser, 1 );
+    layout->addWidget( splitter, 1 );
     setLayout( layout );
     resize( 1200, 800 );
+    updateSelection();
+}
+
+QList<LogSection> RepetitionWindow::checkedSections() const
+{
+    QList<LogSection> sections;
+    for ( int i = 0; i < items_.size(); ++i ) {
+        const QTreeWidgetItem* row = rows_[i];
+        // The position of a cycle is kept, to display which one it is
+        LogSection section = items_[i].section;
+        for ( int cycle = 0; cycle < items_[i].count; ++cycle ) {
+            if ( row->child( cycle )->checkState( 0 ) != Qt::Checked ) {
+                section.cycles[cycle].clear();
+                section.others[cycle].clear();
+            }
+        }
+        if ( section.nbLines() > 0 )
+            sections << section;
+    }
+    return sections;
+}
+
+void RepetitionWindow::sortBy( int column )
+{
+    // The largest numbers are the most interesting
+    const Qt::SortOrder first_order =
+        ( column == 1 || column == 2 ) ? Qt::DescendingOrder : Qt::AscendingOrder;
+    const Qt::SortOrder order = ( column != sortColumn_ ) ? first_order :
+        sortOrder_ == Qt::AscendingOrder ? Qt::DescendingOrder : Qt::AscendingOrder;
+    sortColumn_ = column;
+    sortOrder_ = order;
+    list_->header()->setSortIndicator( column, order );
+    // (the cycles stay in their order)
+    list_->invisibleRootItem()->sortChildren( column, order );
+}
+
+void RepetitionWindow::updateSelection()
+{
+    // (a line can be in a group and in a repetition)
+    QSet<qint64> lines;
+    QSet<QString> other_lines;
+    int nb_cycles = 0;
+    const auto sections = checkedSections();
+    for ( const LogSection& section : sections ) {
+        for ( int i = 0; i < section.cycles.size(); ++i ) {
+            nb_cycles += !section.cycles[i].isEmpty() || !section.others[i].isEmpty();
+            for ( qint64 line : section.cycles[i] )
+                lines << line;
+            for ( const OtherFileLine& line : section.others[i] )
+                other_lines << line.file + ":" + QString::number( line.line );
+        }
+    }
+
+    const int nb_lines = lines.size() + other_lines.size();
+    selectionLabel_->setText( tr( "%1 checked (%2 times), %3 lines" )
+            .arg( sections.size() ).arg( nb_cycles ).arg( nb_lines )
+            + ( other_lines.isEmpty() ? QString() :
+                tr( " (%1 from another file)" ).arg( other_lines.size() ) ) );
+    addButton_->setEnabled( nb_lines > 0 );
+}
+
+void RepetitionWindow::checkAll( bool checked )
+{
+    {
+        const QSignalBlocker blocker( list_ );
+        for ( int i = 0; i < items_.size(); ++i )
+            rows_[i]->setCheckState( 0, checked ? Qt::Checked : Qt::Unchecked );
+    }
+    list_->viewport()->update();
+    updateSelection();
+}
+
+void RepetitionWindow::checkSelected( bool checked )
+{
+    {
+        const QSignalBlocker blocker( list_ );
+        const Qt::CheckState state = checked ? Qt::Checked : Qt::Unchecked;
+        for ( QTreeWidgetItem* row : list_->selectedItems() ) {
+            // (the children of a selected row are included, unless some of them are
+            // selected: they are more precise)
+            bool child_selected = false;
+            for ( int i = 0; i < row->childCount(); ++i )
+                child_selected |= row->child( i )->isSelected();
+            if ( !child_selected )
+                row->setCheckState( 0, state );
+        }
+    }
+    list_->viewport()->update();
+    updateSelection();
 }

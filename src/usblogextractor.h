@@ -20,10 +20,12 @@
 #define USBLOGEXTRACTOR_H
 
 #include <atomic>
+#include <functional>
 #include <memory>
 
 #include <QHash>
 #include <QList>
+#include <QRegularExpression>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -66,6 +68,8 @@ struct UsbLogEntry {
     qint64 wallTime;        // ms, see LogClock
     int error;              // ms, 0 for logcat
     QString message;        // text without the time and process
+    // Repetition chosen by the user containing the line, e.g. G1 2/3
+    QString repetition = QString();
 
     // Times are only comparable inside a group: 0 for wall clock times, 1 for
     // kernel times that could not be converted, 2 for the previous boot.
@@ -87,6 +91,20 @@ struct UsbTimeline {
     QStringList files;
 };
 
+// Lines chosen by the user
+struct ChosenLines {
+    // By name of file (without its directory), empty for the log itself.
+    // They start at 0 and are sorted.
+    QHash<QString, std::vector<qint64>> lines;
+    // See UsbLogEntry::repetition, for some of these lines
+    QHash<QString, QHash<qint64, QString>> repetitions;
+
+    void add( const QString& file, qint64 line, const QString& repetition );
+    // To be called when all the lines are added
+    void sort();
+    int size() const;
+};
+
 // Find the USB lines, one line at a time. It supports the Android dumpState /
 // bugreport files, as well as simple logcat or kernel logs.
 class UsbLogParser
@@ -97,10 +115,14 @@ class UsbLogParser
     // Better: date of the capture. The one written in a dumpState is always used.
     UsbLogParser( const QDate& capture, const QString& file );
 
-    // Only keep these lines of the first file, sorted. The others are still used for
-    // the clock. If keep_all is set, they are kept even if they are not recognized
+    // Only keep these lines. The others are still used for the clock. If keep_all is set, they are kept even if they are not recognized
     // as related to USB, as long as they are from logcat or the kernel.
-    void setLines( std::vector<qint64> lines, bool keep_all );
+    void setLines( const ChosenLines& lines, bool keep_all );
+
+    // Look for the lines about something else than USB: those matching this regular
+    // expression, or all of them if it is empty. Their lane is then the name of their
+    // module, which is not in UsbLanes.
+    void setTopic( const QRegularExpression& topic );
 
     // The next lines are from another file about the same device
     void startFile( const QString& file );
@@ -108,14 +130,16 @@ class UsbLogParser
     bool isDumpState() const { return dumpState_; }
 
     void addLine( qint64 line, const QString& text );
-    // To be called once, when all the lines have been added.
-    UsbTimeline finish();
+    // To be called once, when all the lines have been added. The result must not be
+    // used if it has been interrupted.
+    UsbTimeline finish( const std::atomic<bool>* interrupted = nullptr );
 
   private:
-    enum class Section { Any, Ignored, Logcat, Kernel, UsbLog, LastKmsg };
+    // OtherLogcat is only used for the lines given to setLines()
+    enum class Section { Any, Ignored, Logcat, OtherLogcat, Kernel, UsbLog, LastKmsg };
 
     static Section sectionFromTitle( const QString& title );
-    void addLogcat( qint64 line, const QString& text );
+    void addLogcat( qint64 line, const QString& text, bool use_for_clock = true );
     void addKernel( qint64 line, const QString& text, UsbLogEntry::Source source );
     void addUsbLog( qint64 line, const QString& text );
 
@@ -138,11 +162,18 @@ class UsbLogParser
     QSet<QString> seen_;
     QSet<QString> kept_;
 
+    // Lane of a line for the topic, empty if it is not about it
+    QString topicLane( const char* source, const QString& module, const QString& message ) const;
+    bool hasTopic_ = false;
+    QRegularExpression topic_;
+
     // Whether to add the line to the entries
     bool isWanted( qint64 line ) const;
     bool restricted_ = false;
     bool keepAll_ = false;
-    std::vector<qint64> lines_;
+    ChosenLines chosen_;
+    // The ones of the current file
+    std::vector<qint64> wanted_;
 };
 
 // Thread running the parser on a file
@@ -159,7 +190,12 @@ class UsbLogExtractor : public QThread
     ~UsbLogExtractor();
 
     // See UsbLogParser::setLines(). To be called before starting the thread.
-    void setLines( std::vector<qint64> lines );
+    void setLines( const ChosenLines& lines );
+    // See UsbLogParser::setTopic(). To be called before starting the thread.
+    void setTopic( const QRegularExpression& topic );
+    // Called by the thread at the end, unless it is interrupted
+    void setNextStep( std::function<void( const UsbTimeline& )> next_step )
+    { nextStep_ = next_step; }
     // Above this, only the lines related to USB are kept
     static const int MAX_KEPT_LINES = 20000;
 
@@ -184,7 +220,10 @@ class UsbLogExtractor : public QThread
     QString fileName_;
     std::atomic<bool> interrupted_;
     bool restricted_ = false;
-    std::vector<qint64> lines_;
+    ChosenLines lines_;
+    bool hasTopic_ = false;
+    QRegularExpression topic_;
+    std::function<void( const UsbTimeline& )> nextStep_;
     UsbTimeline timeline_;
 };
 
