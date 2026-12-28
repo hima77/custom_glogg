@@ -111,7 +111,9 @@ void QuickFindWidget::userActivate()
 
 void QuickFindWidget::changeDisplayedPattern( const QString& newPattern )
 {
-    editQuickFind_->setText( newPattern );
+    // (this would move the cursor to the end while the user is typing)
+    if ( newPattern != editQuickFind_->text() )
+        editQuickFind_->setText( newPattern );
 }
 
 void QuickFindWidget::notify( const QFNotification& message )

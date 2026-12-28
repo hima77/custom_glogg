@@ -21,6 +21,7 @@
 #include <cmath>
 
 #include <QAction>
+#include <QComboBox>
 #include <QDesktopServices>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -33,6 +34,7 @@
 #include <QSet>
 #include <QSignalBlocker>
 #include <QSplitter>
+#include <QStackedWidget>
 #include <QTreeWidget>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -174,35 +176,76 @@ namespace {
 //
 
 AnalysisWindow::AnalysisWindow( Content content,
-        std::shared_ptr<const AnalysisReport> report, const QString& directory,
-        QWidget* parent ) : QDialog( parent ), report_( report )
+        const QList<SavedAnalysis>& analyses, QWidget* parent )
+    : QDialog( parent ), content_( content )
 {
     setAttribute( Qt::WA_DeleteOnClose );
     setWindowFlags( Qt::Window );
-    setWindowTitle( ( content == Content::Diagram ? tr( "Sequence diagram" ) :
-                tr( "Log steps" ) ) + " - " + report->name );
+
+    auto layout = new QVBoxLayout;
+    auto pages = new QStackedWidget;
+    // The pages are only created when they are needed
+    const auto show_page = [this, analyses, pages]( int index ) {
+        const QString name = "page" + QString::number( index );
+        auto page = pages->findChild<QWidget*>( name, Qt::FindDirectChildrenOnly );
+        if ( !page ) {
+            page = createPage( analyses[index] );
+            page->setObjectName( name );
+            pages->addWidget( page );
+        }
+        pages->setCurrentWidget( page );
+        setWindowTitle( ( content_ == Content::Diagram ? tr( "Sequence diagram" ) :
+                    tr( "Log steps" ) ) + " - " + analyses[index].report->name );
+    };
+
+    if ( analyses.size() > 1 ) {
+        auto box = new QComboBox;
+        box->setObjectName( "analysisBox" );
+        for ( int i = 0; i < analyses.size(); ++i ) {
+            const AnalysisReport& report = *analyses[i].report;
+            const auto& entries = report.timeline.entries;
+            box->addItem( QString( "%1/%2   " ).arg( i + 1 ).arg( analyses.size() )
+                    + entries[report.occurrence.first].displayTime( true ) + " ~ "
+                    + entries[report.occurrence.last].displayTime( true ) + "   "
+                    + report.occurrence.title );
+        }
+        connect( box, static_cast<void ( QComboBox::* )( int )>(
+                    &QComboBox::currentIndexChanged ), this, show_page );
+        layout->addWidget( box );
+    }
+    layout->addWidget( pages, 1 );
+    show_page( 0 );
+
+    setLayout( layout );
+    resize( 1200, 800 );
+}
+
+QWidget* AnalysisWindow::createPage( const SavedAnalysis& analysis )
+{
+    const std::shared_ptr<const AnalysisReport> report = analysis.report;
 
     auto buttons = new QHBoxLayout;
     auto layout = new QVBoxLayout;
+    layout->setContentsMargins( 0, 0, 0, 0 );
     layout->addLayout( buttons );
 
-    const auto add_button = [this, buttons]( const QString& text ) {
+    const auto add_button = [buttons]( const QString& text ) {
         auto button = new QPushButton( text );
         button->setAutoDefault( false );
         buttons->addWidget( button );
         return button;
     };
 
-    if ( content == Content::Diagram ) {
+    if ( content_ == Content::Diagram ) {
         auto view = new SequenceDiagramView( SequenceDiagram(
                     report->timeline, report->occurrence, report->result ) );
         connect( add_button( "-" ), SIGNAL( clicked() ), view, SLOT( zoomOut() ) );
         connect( add_button( "100%" ), SIGNAL( clicked() ), view, SLOT( resetZoom() ) );
         connect( add_button( "+" ), SIGNAL( clicked() ), view, SLOT( zoomIn() ) );
-        connect( view, &SequenceDiagramView::stepClicked, this, [this]( int step ) {
+        connect( view, &SequenceDiagramView::stepClicked, this, [this, report]( int step ) {
             // (only the log itself is displayed)
-            for ( int index : report_->result.steps[step].entries ) {
-                const UsbLogEntry& entry = report_->timeline.entries[index];
+            for ( int index : report->result.steps[step].entries ) {
+                const UsbLogEntry& entry = report->timeline.entries[index];
                 if ( entry.file == 0 ) {
                     emit lineRequested( entry.line );
                     return;
@@ -218,10 +261,11 @@ AnalysisWindow::AnalysisWindow( Content content,
         layout->addWidget( browser, 1 );
     }
 
-    addFolderButtons( this, buttons, directory );
+    addFolderButtons( this, buttons, analysis.directory );
 
-    setLayout( layout );
-    resize( 1200, 800 );
+    auto page = new QWidget;
+    page->setLayout( layout );
+    return page;
 }
 
 //

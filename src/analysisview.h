@@ -125,15 +125,18 @@ class AnalysisWindow : public QDialog
   public:
     enum class Content { Diagram, Steps };
 
-    AnalysisWindow( Content content, std::shared_ptr<const AnalysisReport> report,
-            const QString& directory, QWidget* parent = nullptr );
+    // If there are several analyses, the user chooses the one displayed
+    AnalysisWindow( Content content, const QList<SavedAnalysis>& analyses,
+            QWidget* parent = nullptr );
 
   signals:
     // The user wants to see this line in the log
     void lineRequested( qint64 line );
 
   private:
-    std::shared_ptr<const AnalysisReport> report_;
+    QWidget* createPage( const SavedAnalysis& analysis );
+
+    Content content_;
 };
 
 #endif

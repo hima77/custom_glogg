@@ -165,6 +165,8 @@ set(glogg_UTESTS
 set(glogg_ITESTS
     logdataTest.cpp
     logfiltereddataTest.cpp
+    quickfindpatternTest.cpp
+    aipanelTest.cpp
 )
 
 # Performance tests

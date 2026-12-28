@@ -202,14 +202,19 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
             .arg( ScenarioList::fileName() ) );
     loadScenarios();
 
+    sequencesButton_ = new QToolButton;
+    sequencesButton_->setObjectName( "aiSequences" );
+    sequencesButton_->setText( tr( "Sequences..." ) );
+    sequencesButton_->setToolTip( tr( "Choose other sequences found by the last scenario "
+                "analysis, without searching them again" ) );
     diagramButton_ = new QToolButton;
     diagramButton_->setObjectName( "aiDiagram" );
     diagramButton_->setText( tr( "Sequence diagram" ) );
-    diagramButton_->setToolTip( tr( "Show the diagram of the last scenario analysis" ) );
+    diagramButton_->setToolTip( tr( "Show the diagram of the last sequences analysed" ) );
     stepsButton_ = new QToolButton;
     stepsButton_->setObjectName( "aiSteps" );
     stepsButton_->setText( tr( "Log steps" ) );
-    stepsButton_->setToolTip( tr( "Show the log steps of the last scenario analysis" ) );
+    stepsButton_->setToolTip( tr( "Show the log steps of the last sequences analysed" ) );
 
     repetitionsButton_ = new QToolButton;
     repetitionsButton_->setObjectName( "aiRepetitions" );
@@ -267,6 +272,7 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     splitter->addWidget( promptPane );
 
     auto buttonLayout = new QHBoxLayout;
+    buttonLayout->addWidget( sequencesButton_ );
     buttonLayout->addWidget( diagramButton_ );
     buttonLayout->addWidget( stepsButton_ );
     buttonLayout->addWidget( repetitionsButton_ );
@@ -304,6 +310,7 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
             this, SLOT( inputChanged() ) );
     connect( scenarioBox_, SIGNAL( activated( int ) ),
             this, SLOT( scenarioChosen( int ) ) );
+    connect( sequencesButton_, SIGNAL( clicked() ), this, SLOT( chooseAgain() ) );
     connect( diagramButton_, SIGNAL( clicked() ), this, SLOT( showDiagram() ) );
     connect( stepsButton_, SIGNAL( clicked() ), this, SLOT( showSteps() ) );
     connect( repetitionsButton_, SIGNAL( clicked() ), this, SLOT( findLogRepetitions() ) );
@@ -705,6 +712,12 @@ void AiPanel::runError( QProcess::ProcessError error )
 
 void AiPanel::endRun( const QString& status )
 {
+    // (the user has stopped, or the AI has failed)
+    if ( queue_.size() > 0 && selected_.size() > 1 )
+        appendResult( "\n" + tr( "[%1 of the %2 selected sequences are not analysed]" )
+                .arg( queue_.size() ).arg( selected_.size() ) );
+    queue_.clear();
+
     // (can be large)
     keywordRequest_ = KeywordRequest();
     phase_ = Phase::Idle;
@@ -727,7 +740,11 @@ void AiPanel::updateElapsedTime()
                         tr( "2/3 Looking for the scenario... %1 s" ) ).arg( seconds ) );
             break;
         case Phase::Analysis:
-            statusLabel_->setText( tr( "3/3 Analysing the sequence... %1 s" ).arg( seconds ) );
+            statusLabel_->setText( ( selected_.size() > 1 ?
+                        tr( "3/3 Analysing the sequences (%1 of %2)..." )
+                            .arg( selected_.indexOf( queue_.value( 0 ) ) + 1 ).arg( selected_.size() ) :
+                        tr( "3/3 Analysing the sequence..." ) )
+                    + tr( " %1 s" ).arg( seconds ) );
             break;
         case Phase::Keywords:
             statusLabel_->setText( tr( "Looking for keywords... %1 s" ).arg( seconds ) );
@@ -839,7 +856,7 @@ void AiPanel::scenarioChosen( int index )
         promptEdit_->setFocus();
 }
 
-void AiPanel::startScenario( const QString& scenario )
+void AiPanel::startScenario( const QString& scenario, bool search_again )
 {
     const auto log = getLog_();
     if ( !log || log->getNbLine() == 0 ) {
@@ -850,6 +867,21 @@ void AiPanel::startScenario( const QString& scenario )
     if ( !readInput() )
         return;
 
+    const QString tool = providerBox_->currentText() + " - "
+        + ( model().isEmpty() ? modelBox_->itemText( 0 ) : model() );
+    // (a search uses many tokens)
+    if ( !search_again && sequences_ && sequences_->base->scenario == scenario
+            && sequences_->base->tool == tool
+            && sequences_->base->logFile == getLogFile_()
+            && sequences_->fileSize == log->getFileSize()
+            && sequences_->fileDate == log->getLastModifiedDate()
+            && sequences_->restricted == restricted_
+            && sequences_->lines.lines == inputLines_.lines.lines
+            && sequences_->lines.repetitions == inputLines_.lines.repetitions ) {
+        chooseOccurrences( Chooser::FromRun );
+        return;
+    }
+
     current_ = std::make_shared<AnalysisReport>();
     current_->scenario = scenario;
     current_->input = inputLines_.description;
@@ -858,8 +890,7 @@ void AiPanel::startScenario( const QString& scenario )
             && scenarioBox_->currentData().toString() == scenario ) ?
         scenarioBox_->currentText() : scenario.simplified().left( 40 );
     current_->logFile = getLogFile_();
-    current_->tool = providerBox_->currentText() + " - "
-        + ( model().isEmpty() ? modelBox_->itemText( 0 ) : model() );
+    current_->tool = tool;
 
     if ( !resultView_->document()->isEmpty() )
         appendResult( "\n\n" );
@@ -1031,7 +1062,7 @@ void AiPanel::askScenario( const QString& previous_error )
         UsbAnalysis::occurrencesPrompt( current_->scenario, current_->timeline,
                 repetitions_, &omitted ) :
         UsbAnalysis::analysisPrompt( current_->scenario, current_->timeline,
-                current_->occurrence, repetitions_, &omitted, occurrences_ );
+                current_->occurrence, repetitions_, &omitted, sequences_->occurrences );
 
     if ( !previous_error.isEmpty() )
         prompt += "\nYour previous answer could not be used: " + previous_error
@@ -1111,80 +1142,188 @@ void AiPanel::answerReceived()
         endRun( trace_back ? tr( "No sequence found" ) : tr( "Scenario not found" ) );
     }
     else {
-        occurrences_ = occurrences;
-        phase_ = Phase::Choice;
-        if ( occurrences.size() == 1 )
-            QTimer::singleShot( 0, this, [this]() { analyse( occurrences_.first() ); } );
-        else
-            chooseOccurrence();
+        const auto log = getLog_();
+        sequences_ = std::make_shared<Sequences>( Sequences{ current_, restricted_,
+                inputLines_.lines, log ? log->getFileSize() : 0,
+                log ? log->getLastModifiedDate() : QDateTime(), occurrences, {} } );
+        for ( int i = 0; i < occurrences.size(); ++i )
+            sequences_->analyses << SavedAnalysis();
+        selected_.clear();
+        if ( occurrences.size() == 1 ) {
+            phase_ = Phase::Choice;
+            QTimer::singleShot( 0, this, [this]() { analyseSelected( { 0 } ); } );
+        }
+        else {
+            chooseOccurrences( Chooser::AfterSearch );
+        }
     }
 }
 
-void AiPanel::chooseOccurrence()
+void AiPanel::chooseAgain()
 {
-    statusLabel_->setText( tr( "Choose an occurrence" ) );
+    if ( phase_ == Phase::Idle && sequences_ )
+        chooseOccurrences( Chooser::FromButton );
+}
+
+void AiPanel::chooseOccurrences( Chooser chooser )
+{
+    const QString previous_status = statusLabel_->text();
+    phase_ = Phase::Choice;
+    updateState();
+    statusLabel_->setText( tr( "Choose the sequences" ) );
     // The dialog is used to stop
     stopButton_->setEnabled( false );
+
+    const auto sequences = sequences_;
+    const auto& occurrences = sequences->occurrences;
+    const auto& entries = sequences->base->timeline.entries;
 
     auto dialog = new QDialog( this );
     dialog->setObjectName( "aiOccurrences" );
     dialog->setAttribute( Qt::WA_DeleteOnClose );
-    dialog->setWindowTitle( ( current_->scenario.isEmpty() ?
-                tr( "%1 sequences found in the log" ) :
-                tr( "%1 occurrences of the scenario" ) )
-            .arg( occurrences_.size() ) );
+    dialog->setWindowTitle( sequences->base->scenario.isEmpty() ?
+            tr( "%1 sequences found in the log" ).arg( occurrences.size() ) :
+            tr( "%1 occurrences of the scenario" ).arg( occurrences.size() )
+                + " - " + sequences->base->name );
 
     auto list = new QTreeWidget;
     list->setRootIsDecorated( false );
-    list->setHeaderLabels( { tr( "Start" ), tr( "End" ), tr( "Occurrence" ),
-            tr( "Description" ) } );
-    for ( const auto& occurrence : occurrences_ ) {
-        const auto& entries = current_->timeline.entries;
+    list->setSelectionMode( QAbstractItemView::ExtendedSelection );
+    list->setAllColumnsShowFocus( true );
+    list->setHeaderLabels( { tr( "Start" ), tr( "End" ), tr( "Analysed" ),
+            tr( "Occurrence" ), tr( "Description" ) } );
+    for ( int i = 0; i < occurrences.size(); ++i ) {
         auto item = new QTreeWidgetItem( list, {
-                entries[occurrence.first].displayTime( true ),
-                entries[occurrence.last].displayTime( true ),
-                occurrence.title, occurrence.summary } );
-        item->setToolTip( 3, occurrence.summary );
+                entries[occurrences[i].first].displayTime( true ),
+                entries[occurrences[i].last].displayTime( true ),
+                sequences->analyses[i].report ? tr( "Yes" ) : QString(),
+                occurrences[i].title, occurrences[i].summary } );
+        item->setToolTip( 4, occurrences[i].summary );
     }
-    for ( int i = 0; i < 3; ++i )
+    for ( int i = 0; i < 4; ++i )
         list->resizeColumnToContents( i );
-    // Propose the most recent one. Those without a wall clock time are at the end
-    // of the list, but they are older.
-    int latest = 0;
-    const auto group = [this]( int index ) {
-        return current_->timeline.entries[occurrences_[index].first].clockGroup();
-    };
-    while ( latest + 1 < occurrences_.size() && group( latest + 1 ) == group( 0 ) )
-        ++latest;
-    list->setCurrentItem( list->topLevelItem( latest ) );
 
+    // Propose the last ones chosen, or the most recent one. Those without a wall clock
+    // time are at the end of the list, but they are older.
+    int latest = 0;
+    const auto group = [&]( int index ) {
+        return entries[occurrences[index].first].clockGroup();
+    };
+    while ( latest + 1 < occurrences.size() && group( latest + 1 ) == group( 0 ) )
+        ++latest;
+    const QList<int> proposed =
+        ( chooser == Chooser::AfterSearch || selected_.isEmpty() ) ? QList<int>{ latest } : selected_;
+    list->setCurrentItem( list->topLevelItem( proposed.last() ) );
+    for ( int index : proposed )
+        list->topLevelItem( index )->setSelected( true );
+
+    auto status = new QLabel;
+    status->setObjectName( "aiOccurrencesStatus" );
     auto buttons = new QDialogButtonBox( QDialogButtonBox::Ok | QDialogButtonBox::Cancel );
-    buttons->button( QDialogButtonBox::Ok )->setText( tr( "Analyse" ) );
+    QPushButton* ok = buttons->button( QDialogButtonBox::Ok );
+
+    const auto selection = [list]() {
+        QList<int> indexes;
+        for ( int i = 0; i < list->topLevelItemCount(); ++i )
+            if ( list->topLevelItem( i )->isSelected() )
+                indexes << i;
+        return indexes;
+    };
+    const auto update = [this, selection, sequences, status, ok]() {
+        const QList<int> indexes = selection();
+        int nb_new = 0;
+        for ( int index : indexes )
+            nb_new += !sequences->analyses[index].report;
+        const bool can_analyse = !executable_.isEmpty();
+        ok->setText( nb_new > 0 ? tr( "Analyse" ) : tr( "Show" ) );
+        ok->setEnabled( !indexes.isEmpty() && ( nb_new == 0 || can_analyse ) );
+        status->setText( tr( "%1 selected, %2 to analyse with the AI. "
+                    "Ctrl+click or Shift+click to select several of them." )
+                .arg( indexes.size() ).arg( nb_new )
+                + ( nb_new > 0 && !can_analyse ?
+                    " " + tr( "The AI tool is not available." ) : QString() ) );
+    };
+    connect( list, &QTreeWidget::itemSelectionChanged, dialog, update );
+    update();
+
     connect( buttons, SIGNAL( accepted() ), dialog, SLOT( accept() ) );
     connect( buttons, SIGNAL( rejected() ), dialog, SLOT( reject() ) );
-    connect( list, SIGNAL( itemDoubleClicked( QTreeWidgetItem*, int ) ),
-            dialog, SLOT( accept() ) );
+    connect( list, &QTreeWidget::itemDoubleClicked, ok, &QPushButton::click );
+    const int SEARCH_AGAIN = 2;
+    if ( chooser == Chooser::FromRun ) {
+        auto again = buttons->addButton( tr( "Search again" ), QDialogButtonBox::ResetRole );
+        again->setObjectName( "aiSearchAgain" );
+        again->setAutoDefault( false );
+        again->setToolTip( tr( "Look for the sequences in the log again with the AI" ) );
+        connect( again, &QPushButton::clicked, dialog,
+                [dialog, SEARCH_AGAIN]() { dialog->done( SEARCH_AGAIN ); } );
+    }
 
     auto layout = new QVBoxLayout;
     layout->addWidget( list );
+    layout->addWidget( status );
     layout->addWidget( buttons );
     dialog->setLayout( layout );
-    dialog->resize( 900, 320 );
+    dialog->resize( 1000, 360 );
 
-    connect( dialog, &QDialog::finished, this, [this, list]( int code ) {
-        const int index = list->indexOfTopLevelItem( list->currentItem() );
-        if ( code == QDialog::Accepted && index >= 0 ) {
-            analyse( occurrences_[index] );
+    connect( dialog, &QDialog::finished, this,
+            [this, selection, sequences, chooser, previous_status, SEARCH_AGAIN]( int code ) {
+        const QList<int> indexes = selection();
+        if ( code == QDialog::Accepted && !indexes.isEmpty() ) {
+            if ( chooser != Chooser::AfterSearch ) {
+                stopRequested_ = false;
+                elapsed_.start();
+                appendResult( "\n\n[" + ( sequences->base->scenario.isEmpty() ?
+                            tr( "Sequences found in the log" ) : sequences->base->name ) + "]\n" );
+            }
+            analyseSelected( indexes );
         }
-        else {
+        else if ( code == SEARCH_AGAIN ) {
+            endRun( QString() );
+            startScenario( sequences->base->scenario, true );
+        }
+        else if ( chooser == Chooser::AfterSearch ) {
             appendResult( tr( "[Stopped]" ) );
             endRun( tr( "Stopped" ) );
+        }
+        else {
+            endRun( previous_status );
         }
     } );
     dialog->open();
 }
 
-void AiPanel::analyse( const UsbAnalysis::Occurrence& occurrence )
+void AiPanel::analyseSelected( const QList<int>& indexes )
+{
+    selected_ = indexes;
+    queue_.clear();
+    for ( int index : indexes )
+        if ( !sequences_->analyses[index].report )
+            queue_ << index;
+    updateAnalyses();
+
+    if ( queue_.isEmpty() ) {
+        appendResult( tr( "%1 sequences already analysed" ).arg( indexes.size() ) );
+        endRun( tr( "%1 sequences displayed" ).arg( indexes.size() ) );
+        showDiagram();
+        return;
+    }
+    elapsedTimer_.start( 1000 );
+    analyseNext();
+}
+
+void AiPanel::updateAnalyses()
+{
+    QList<SavedAnalysis> finished;
+    for ( int index : selected_ )
+        if ( sequences_->analyses[index].report )
+            finished << sequences_->analyses[index];
+    // (the previous ones can still be displayed in the meantime)
+    if ( !finished.isEmpty() )
+        analyses_ = finished;
+}
+
+void AiPanel::analyseNext()
 {
     if ( stopRequested_ ) {
         appendResult( tr( "[Stopped]" ) );
@@ -1192,18 +1331,24 @@ void AiPanel::analyse( const UsbAnalysis::Occurrence& occurrence )
         return;
     }
 
+    const UsbAnalysis::Occurrence occurrence = sequences_->occurrences[queue_.first()];
+    current_ = std::make_shared<AnalysisReport>( *sequences_->base );
+    // (the user can have changed it since the search)
+    current_->tool = providerBox_->currentText() + " - "
+        + ( model().isEmpty() ? modelBox_->itemText( 0 ) : model() );
     current_->occurrence = occurrence;
     if ( current_->scenario.isEmpty() && !occurrence.title.isEmpty() )
         current_->name = occurrence.title;
     const auto& entries = current_->timeline.entries;
-    appendResult( QString( "%1 ~ %2  %3\n" ).arg(
-                entries[occurrence.first].displayTime( true ),
-                entries[occurrence.last].displayTime( true ), occurrence.title ) );
+    appendResult( ( selected_.size() > 1 ? QString( "(%1/%2) " )
+                .arg( selected_.indexOf( queue_.first() ) + 1 ).arg( selected_.size() ) : QString() )
+            + entries[occurrence.first].displayTime( true ) + " ~ "
+            + entries[occurrence.last].displayTime( true ) + "  " + occurrence.title + "\n" );
 
     const QStringList empty_layers =
         UsbAnalysis::layersWithoutLog( current_->timeline, occurrence );
     if ( !empty_layers.isEmpty() )
-        appendResult( ( restricted_ ?
+        appendResult( ( sequences_->restricted ?
                     tr( "No log for %1 in this period: it is not in the input lines, "
                         "so its lanes are empty" ) :
                     tr( "No log for %1 in this period: the files do not have any "
@@ -1220,10 +1365,11 @@ void AiPanel::analyse( const UsbAnalysis::Occurrence& occurrence )
 void AiPanel::finishScenario( const UsbAnalysis::Result& result )
 {
     current_->result = result;
-    report_ = current_;
 
     QString error;
-    reportDirectory_ = report_->save( &error );
+    const QString directory = current_->save( &error );
+    sequences_->analyses[queue_.takeFirst()] = { current_, directory };
+    updateAnalyses();
 
     for ( int i = 0; i < result.expected.size(); ++i ) {
         const auto& expected = result.expected[i];
@@ -1237,10 +1383,17 @@ void AiPanel::finishScenario( const UsbAnalysis::Result& result )
     if ( result.rejected > 0 )
         appendResult( tr( " (%1 items of the AI ignored, as they do not match the log)" )
                 .arg( result.rejected ) );
-    appendResult( "\n" + ( reportDirectory_.isEmpty() ?
+    appendResult( "\n" + ( directory.isEmpty() ?
                 tr( "[Not saved: %1]" ).arg( error ) :
-                tr( "Saved in %1" ).arg( reportDirectory_ ) ) );
+                tr( "Saved in %1" ).arg( directory ) ) );
 
+    if ( !queue_.isEmpty() ) {
+        appendResult( "\n\n" );
+        updateState();
+        // (not from the slot called by the process which has just finished)
+        QTimer::singleShot( 0, this, [this]() { analyseNext(); } );
+        return;
+    }
     endRun( tr( "Done in %1 s" ).arg( elapsed_.elapsed() / 1000 ) );
 }
 
@@ -1256,11 +1409,11 @@ void AiPanel::showSteps()
 
 void AiPanel::showWindow( bool diagram )
 {
-    if ( !report_ )
+    if ( analyses_.isEmpty() )
         return;
 
     auto window = new AnalysisWindow( diagram ? AnalysisWindow::Content::Diagram :
-            AnalysisWindow::Content::Steps, report_, reportDirectory_, this );
+            AnalysisWindow::Content::Steps, analyses_, this );
     connect( window, SIGNAL( lineRequested( qint64 ) ),
             this, SIGNAL( lineRequested( qint64 ) ) );
     window->show();
@@ -1273,8 +1426,9 @@ void AiPanel::updateState()
     modelBox_->setEnabled( phase_ == Phase::Idle );
     detectButton_->setEnabled( phase_ == Phase::Idle );
     scenarioBox_->setEnabled( phase_ == Phase::Idle );
-    diagramButton_->setEnabled( report_ != nullptr );
-    stepsButton_->setEnabled( report_ != nullptr );
+    sequencesButton_->setEnabled( phase_ == Phase::Idle && sequences_ != nullptr );
+    diagramButton_->setEnabled( !analyses_.isEmpty() );
+    stepsButton_->setEnabled( !analyses_.isEmpty() );
     repetitionsButton_->setEnabled( phase_ == Phase::Idle );
     topicBox_->setEnabled( phase_ == Phase::Idle );
     taskBox_->setEnabled( phase_ == Phase::Idle );

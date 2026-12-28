@@ -23,6 +23,7 @@
 #include <memory>
 #include <vector>
 
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QList>
 #include <QProcess>
@@ -33,6 +34,7 @@
 
 #include "aicli.h"
 #include "keywordlist.h"
+#include "analysisreport.h"
 #include "logsection.h"
 #include "repetitiontopic.h"
 #include "usbanalysis.h"
@@ -43,8 +45,6 @@ class QPlainTextEdit;
 class QToolButton;
 class LogData;
 class ScenarioBox;
-struct AnalysisReport;
-struct RepetitionReport;
 
 // Process run in its own process group (on Unix), so that it can be stopped
 // with all its children: the tools are often wrappers around other processes.
@@ -69,8 +69,9 @@ class AiProcess : public QProcess
 //
 // The prompt can also be a USB scenario to look for. The analysis is then done in
 // several steps: the USB lines are extracted from the log (without AI), the AI
-// looks for the occurrences of the scenario, the user chooses one if there are
-// several, and the AI describes it. It is also possible to do it without any
+// looks for the occurrences of the scenario, the user chooses some of them if there
+// are several, and the AI describes each of them. What has been found is kept, so that
+// the user can choose other ones later. It is also possible to do it without any
 // scenario: the AI traces back the sequences from the log, and guesses it.
 class AiPanel : public QWidget
 {
@@ -140,6 +141,8 @@ class AiPanel : public QWidget
     void extractionFinished();
     void showDiagram();
     void showSteps();
+    // Choose among the sequences already found, without searching them again
+    void chooseAgain();
     // Look for the repetitions in the whole log, without AI
     void findLogRepetitions();
 
@@ -175,8 +178,10 @@ class AiPanel : public QWidget
 
     // Scenario
     void loadScenarios();
-    // The scenario is empty to trace it back from the log
-    void startScenario( const QString& scenario );
+    // The scenario is empty to trace it back from the log. If it has already been
+    // searched in the same log, the user chooses among what was found, unless
+    // search_again is set.
+    void startScenario( const QString& scenario, bool search_again = false );
     void loadTopics();
     // Read the log, for a scenario or for the repetitions
     void startExtraction( std::shared_ptr<const LogData> log );
@@ -184,8 +189,15 @@ class AiPanel : public QWidget
     // Ask the AI for the current phase, with what was wrong the first time
     void askScenario( const QString& previous_error = QString() );
     void answerReceived();
-    void chooseOccurrence();
-    void analyse( const UsbAnalysis::Occurrence& occurrence );
+    // How the dialog has been opened
+    enum class Chooser { AfterSearch, FromRun, FromButton };
+    void chooseOccurrences( Chooser chooser );
+    // Analyse those which are not yet, then show them
+    void analyseSelected( const QList<int>& indexes );
+    // Analyse the first one of the queue
+    void analyseNext();
+    // Make the finished ones available
+    void updateAnalyses();
     void finishScenario( const UsbAnalysis::Result& result );
     void showWindow( bool diagram );
 
@@ -204,6 +216,7 @@ class AiPanel : public QWidget
     // The input has been chosen by us, as the task needs one
     bool automaticInput_ = false;
     ScenarioBox* scenarioBox_;
+    QToolButton* sequencesButton_;
     QToolButton* diagramButton_;
     QToolButton* stepsButton_;
     QToolButton* repetitionsButton_;
@@ -250,15 +263,33 @@ class AiPanel : public QWidget
     bool restricted_ = false;
     Lines inputLines_;
     std::shared_ptr<AnalysisReport> current_;
-    QList<UsbAnalysis::Occurrence> occurrences_;
     QString answer_;
     bool retried_ = false;
     // Of the part of the log given to the AI
     QList<Repetition> repetitions_;
 
-    // Last successful analysis, and where it has been saved
-    std::shared_ptr<const AnalysisReport> report_;
-    QString reportDirectory_;
+    // Last scenario found in the log
+    struct Sequences {
+        // Common to all the sequences, without any result
+        std::shared_ptr<const AnalysisReport> base;
+        // To know whether it would be the same search
+        bool restricted;
+        ChosenLines lines;
+        qint64 fileSize;
+        QDateTime fileDate;
+
+        QList<UsbAnalysis::Occurrence> occurrences;
+        // For each occurrence, without report if it is not analysed yet
+        QList<SavedAnalysis> analyses;
+    };
+    std::shared_ptr<Sequences> sequences_;
+    // Positions in the sequences: those chosen by the user, and those among them
+    // which still have to be analysed (the first one is being analysed)
+    QList<int> selected_;
+    QList<int> queue_;
+
+    // Displayed by the buttons
+    QList<SavedAnalysis> analyses_;
 };
 
 #endif

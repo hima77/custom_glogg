@@ -19,6 +19,8 @@
 #ifndef ANALYSISREPORT_H
 #define ANALYSISREPORT_H
 
+#include <memory>
+
 #include <QString>
 
 #include "repetitiontopic.h"
@@ -49,6 +51,12 @@ struct AnalysisReport {
     QString otherFiles() const;
     QString scenarioText() const;
     QString duration( const UsbAnalysis::Interval& interval ) const;
+};
+
+// An analysis which is finished
+struct SavedAnalysis {
+    std::shared_ptr<const AnalysisReport> report;
+    QString directory;      // empty if it could not be saved
 };
 
 // Repetitions of a log, without AI
