@@ -4,6 +4,8 @@
 #include "log.h"
 #include "test_utils.h"
 
+#include "filteredview.h"
+#include "quickfindpattern.h"
 #include "data/logdata.h"
 #include "data/logfiltereddata.h"
 
@@ -115,6 +117,31 @@ TEST_F( TimeOrder, isUpdated ) {
     ASSERT_THAT( lines(), testing::ElementsAre( 50, 40, 10, 5, 30 ) );
     filtered_data->setSortedByTime( false );
     ASSERT_THAT( lines(), testing::ElementsAre( 5, 10, 30, 40, 50 ) );
+}
+
+TEST_F( TimeOrder, isCopiedForKernelLines ) {
+    QuickFindPattern pattern;
+    FilteredView view( filtered_data, &pattern );
+    view.setTimesVisible( true );
+    view.updateData();
+    const QString time = QString( QChar( 0x2248 ) ) + "01-01 00:00:00.005 ";
+
+    // Only the time of line 10, at the 4th place, is converted
+    view.selectAll();
+    QStringList expected = view.getSelection().split( '\n' );
+    ASSERT_THAT( expected.size(), testing::Eq( 5 ) );
+    expected[3].prepend( time );
+    ASSERT_THAT( view.textToCopy(), testing::Eq( expected.join( "\n" ) ) );
+
+    view.selectAndDisplayLine( 3 );
+    ASSERT_THAT( view.textToCopy(), testing::Eq( time + view.getSelection() ) );
+    view.selectAndDisplayLine( 0 );
+    ASSERT_THAT( view.textToCopy(), testing::Eq( view.getSelection() ) );
+
+    // As it is displayed
+    view.selectAll();
+    view.setTimesVisible( false );
+    ASSERT_THAT( view.textToCopy(), testing::Eq( view.getSelection() ) );
 }
 
 class AddedLines : public MarksBehaviour {

@@ -177,6 +177,9 @@ class AbstractLogView :
     int getTopLine() const;
     // Return the text of the current selection.
     QString getSelection() const;
+    // Same, but whole lines start with the time displayed next to them if it is converted
+    // from the clock of the kernel (their text does not contain it).
+    QString textToCopy() const;
     // Lines of the view which are at least partially selected
     QList<int> getSelectedLines() const;
     // Instructs the widget to select the whole text.

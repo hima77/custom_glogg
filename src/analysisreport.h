@@ -98,6 +98,15 @@ struct RepetitionReport {
     QString save( QString* error ) const;
 };
 
+// Common to the reports: style sheet, and start of a table with its first row
+QString reportStyle();
+QString reportTable();
+
+// Write files in a new private directory. Returns its path, or an empty string and sets
+// the error.
+struct OutputFile { QString name; QByteArray content; };
+QString saveReportFiles( const QString& name, const QList<OutputFile>& files, QString* error );
+
 // Text for a duration in ms, with a suitable unit
 QString durationText( double ms );
 

@@ -37,6 +37,8 @@ SOURCES += \
     src/keywordhighlighter.cpp \
     src/keywordlist.cpp \
     src/keywordsuggestion.cpp \
+    src/keywordcounter.cpp \
+    src/faultdetector.cpp \
     src/repetitiontopic.cpp \
     src/keywordpanel.cpp \
     src/timediff.cpp \
@@ -99,6 +101,8 @@ HEADERS += \
     src/keywordhighlighter.h \
     src/keywordlist.h \
     src/keywordsuggestion.h \
+    src/keywordcounter.h \
+    src/faultdetector.h \
     src/repetitiontopic.h \
     src/keywordpanel.h \
     src/timediff.h \

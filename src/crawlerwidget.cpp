@@ -120,9 +120,9 @@ int CrawlerWidget::getTopLine() const
 QString CrawlerWidget::getSelectedText() const
 {
     if ( filteredView->hasFocus() )
-        return filteredView->getSelection();
+        return filteredView->textToCopy();
     else
-        return logMainView->getSelection();
+        return logMainView->textToCopy();
 }
 
 void CrawlerWidget::selectAll()

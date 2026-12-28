@@ -205,8 +205,8 @@ AnalysisWindow::AnalysisWindow( Content content,
             const AnalysisReport& report = *analyses[i].report;
             const auto& entries = report.timeline.entries;
             box->addItem( QString( "%1/%2   " ).arg( i + 1 ).arg( analyses.size() )
-                    + entries[report.occurrence.first].displayTime( true ) + " ~ "
-                    + entries[report.occurrence.last].displayTime( true ) + "   "
+                    + entries[report.occurrence.first].fullTime() + " ~ "
+                    + entries[report.occurrence.last].fullTime() + "   "
                     + report.occurrence.title );
         }
         connect( box, static_cast<void ( QComboBox::* )( int )>(
@@ -513,4 +513,115 @@ void RepetitionWindow::checkSelected( bool checked )
     }
     list_->viewport()->update();
     updateSelection();
+}
+
+//
+// FaultWindow
+//
+
+FaultWindow::FaultWindow( const FaultReport& report, const QString& directory,
+        QWidget* parent ) : QDialog( parent ), faults_( report.faults )
+{
+    setAttribute( Qt::WA_DeleteOnClose );
+    setWindowFlags( Qt::Window );
+    setWindowTitle( tr( "Faults" ) );
+
+    list_ = new QTreeWidget;
+    list_->setObjectName( "faultList" );
+    list_->setRootIsDecorated( false );
+    list_->setUniformRowHeights( true );
+    list_->setSelectionMode( QAbstractItemView::ExtendedSelection );
+    list_->setHeaderLabels( { "#", tr( "Type" ), tr( "Status" ), tr( "Time" ), tr( "Line" ),
+            tr( "Times" ), tr( "Suspected modules" ), tr( "Problem" ) } );
+    for ( int i = 0; i < faults_.size(); ++i ) {
+        const Fault& fault = faults_[i];
+        auto row = new QTreeWidgetItem( list_, { "F" + QString::number( i + 1 ), fault.kindName(),
+                fault.certain ? tr( "Found" ) : tr( "Suspected" ), fault.timeText(),
+                QString::number( fault.line + 1 ), QString::number( fault.count ),
+                fault.modules.join( ", " ), fault.title } );
+        row->setToolTip( 6, row->text( 6 ) );
+        row->setToolTip( 7, fault.title );
+    }
+    for ( int column = 0; column < list_->columnCount() - 1; ++column )
+        list_->resizeColumnToContents( column );
+    list_->setColumnWidth( 6, qMin( list_->columnWidth( 6 ), 300 ) );
+
+    auto browser = new ReportBrowser( QString() );
+    browser->setObjectName( "faultText" );
+    connect( browser, SIGNAL( lineRequested( qint64 ) ),
+            this, SIGNAL( lineRequested( qint64 ) ) );
+    connect( list_, &QTreeWidget::currentItemChanged, this,
+            [this, browser]( QTreeWidgetItem* item ) {
+        const int index = list_->indexOfTopLevelItem( item );
+        if ( index >= 0 )
+            browser->setHtml( "<html><head><style>" + reportStyle() + "</style></head><body>"
+                    + FaultReport::toHtml( faults_[index], index + 1, true ) + "</body></html>" );
+    } );
+    connect( list_, &QTreeWidget::itemDoubleClicked, this, [this]( QTreeWidgetItem* item ) {
+        emit lineRequested( faults_[list_->indexOfTopLevelItem( item )].line ); } );
+    list_->setToolTip( tr( "Double-click to see the line in the log" ) );
+
+    auto explain = new QPushButton( tr( "Explain with AI" ) );
+    explain->setObjectName( "faultExplain" );
+    explain->setToolTip( tr( "Send the lines of this fault to the AI tool chosen in the AI panel" ) );
+    auto add = new QPushButton( tr( "Add to search results" ) );
+    add->setObjectName( "faultAdd" );
+    add->setToolTip( tr( "Add the main lines of the selected faults" ) );
+    for ( QPushButton* button : { explain, add } )
+        button->setAutoDefault( false );
+    statusLabel_ = new QLabel;
+    statusLabel_->setObjectName( "faultStatus" );
+    connect( explain, &QPushButton::clicked, this, [this] {
+        const int index = list_->indexOfTopLevelItem( list_->currentItem() );
+        if ( index >= 0 )
+            emit explanationRequested( faults_[index] );
+    } );
+    connect( add, &QPushButton::clicked, this, [this] {
+        QList<LogSection> sections;
+        for ( int i = 0; i < faults_.size(); ++i ) {
+            if ( !list_->topLevelItem( i )->isSelected() )
+                continue;
+            QList<qint64> lines;
+            for ( const auto& line : faults_[i].keyLines )
+                if ( lines.isEmpty() || lines.last() != line.first )
+                    lines << line.first;
+            sections << LogSection{ "F" + QString::number( i + 1 ), { lines }, { {} } };
+        }
+        if ( sections.isEmpty() )
+            return;
+        emit sectionsRequested( sections, true );
+        setStatus( tr( "Added to the search results" ) );
+    } );
+
+    auto list_buttons = new QHBoxLayout;
+    list_buttons->addWidget( statusLabel_, 1 );
+    list_buttons->addWidget( explain );
+    list_buttons->addWidget( add );
+    auto list_layout = new QVBoxLayout;
+    list_layout->setContentsMargins( 0, 0, 0, 0 );
+    list_layout->addWidget( list_, 1 );
+    list_layout->addLayout( list_buttons );
+    auto list_pane = new QWidget;
+    list_pane->setLayout( list_layout );
+
+    auto splitter = new QSplitter( Qt::Vertical );
+    splitter->setChildrenCollapsible( false );
+    splitter->addWidget( list_pane );
+    splitter->addWidget( browser );
+    splitter->setStretchFactor( 0, 1 );
+    splitter->setStretchFactor( 1, 3 );
+
+    auto buttons = new QHBoxLayout;
+    addFolderButtons( this, buttons, directory );
+    auto layout = new QVBoxLayout;
+    layout->addLayout( buttons );
+    layout->addWidget( splitter, 1 );
+    setLayout( layout );
+    resize( 1200, 800 );
+    list_->setCurrentItem( list_->topLevelItem( 0 ) );
+}
+
+void FaultWindow::setStatus( const QString& text )
+{
+    statusLabel_->setText( text );
 }

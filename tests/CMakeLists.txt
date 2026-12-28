@@ -100,6 +100,8 @@ set(glogg_SOURCES
     ../src/keywordhighlighter.cpp
     ../src/keywordlist.cpp
     ../src/keywordsuggestion.cpp
+    ../src/keywordcounter.cpp
+    ../src/faultdetector.cpp
     ../src/keywordpanel.cpp
     ../src/timediff.cpp
     ../src/timediffdialog.cpp
@@ -157,6 +159,7 @@ set(glogg_UTESTS
     encodingspeculatorTest.cpp
     aicliTest.cpp
     usbanalysisTest.cpp
+    faultdetectorTest.cpp
     keywordlistTest.cpp
     timediffTest.cpp
 )

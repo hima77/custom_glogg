@@ -27,6 +27,7 @@
 #include <QTimer>
 
 #include "analysisreport.h"
+#include "faultdetector.h"
 #include "sequencediagram.h"
 
 // Displays a sequence diagram. The names of the lanes are always visible.
@@ -80,6 +81,32 @@ class ReportBrowser : public QTextBrowser
 };
 
 // Window showing the repetitions of a log. It is deleted when closed.
+// List of the faults with the explanation of the selected one
+class FaultWindow : public QDialog
+{
+  Q_OBJECT
+
+  public:
+    FaultWindow( const FaultReport& report, const QString& directory,
+            QWidget* parent = nullptr );
+
+    // Displayed next to the buttons
+    void setStatus( const QString& text );
+
+  signals:
+    // The user wants to see this line in the log
+    void lineRequested( qint64 line );
+    // The user wants to see the lines of these faults in the search results
+    void sectionsRequested( const QList<LogSection>& sections, bool keep_results );
+    // The user wants the AI to explain this fault
+    void explanationRequested( const Fault& fault );
+
+  private:
+    const QList<Fault> faults_;
+    QTreeWidget* list_;
+    QLabel* statusLabel_;
+};
+
 class RepetitionWindow : public QDialog
 {
   Q_OBJECT

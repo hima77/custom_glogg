@@ -45,21 +45,27 @@ bool isUsable( const QString& pattern )
 }
 }
 
-QString prompt( const QString& scenario, bool with_log, const QString& previous_error )
+QString prompt( const QString& event, bool with_log, const QString& previous_error )
 {
     return QString(
         "You are an expert of the logs of Android devices (logcat, kernel log, dumpState). "
-        "The user looks for a scenario in a log with a log viewer, which displays the "
-        "lines matching any of the keywords the user has checked.\n\n"
-        "Scenario:\n<scenario>\n%1\n</scenario>\n\n"
-        "Task: suggest the keywords (regular expressions) which find the lines worth "
-        "reading for this scenario: what triggers it, its main steps in each layer "
-        "(driver, HAL, framework, application), its result, and its failures.\n"
+        "The user wants to know when, and how many times, an event happened. The log "
+        "viewer displays the lines matching any of the keywords the user has checked.\n\n"
+        "Event:\n<event>\n%1\n</event>\n\n"
+        "Task: suggest the keywords (regular expressions) which find the lines written at "
+        "the very moment this event happens.\n"
         "Rules:\n"
-        "- 5 to %2 keywords, the most useful first.\n"
-        "- Each keyword is about one step or one module, and must be specific enough not "
-        "to match thousands of unrelated lines: prefer the tags, names of functions and "
-        "messages of the logs to common words.\n"
+        "- 1 to %2 keywords, the most reliable first. A few exact ones are better than many.\n"
+        "- A line found must mean that the event has just happened. Ideally each "
+        "occurrence of the event gives a single line for each keyword.\n"
+        "- The same event can be logged by several layers (driver, HAL, framework, "
+        "application): one keyword for each of them, with the value which means this event "
+        "(e.g. USB_STATE=DISCONNECTED, not USB_STATE=).\n"
+        "- Do not include what comes before (cause, request, preparation) or after "
+        "(consequences), the opposite event, nor the lines written periodically or which "
+        "only print the current state.\n"
+        "- If the user describes several events or a whole scenario, only use the event "
+        "which characterizes it best.\n"
         "- %3\n"
         "- The syntax is the one of PCRE, applied to one line at a time. Use the exact case "
         "of the logs, as the search can be case sensitive. Escape the special characters. "
@@ -67,13 +73,14 @@ QString prompt( const QString& scenario, bool with_log, const QString& previous_
         "- \"comment\" says in Korean, in a few words, what the keyword finds.\n\n"
         "Answer with a single JSON object and nothing else. Backslashes must be doubled, "
         "as in any JSON text:\n"
-        "{\"keywords\": [{\"comment\": \"USB 상태 변경\", "
-        "\"pattern\": \"USB_STATE=\\\\w+\"}]}\n" )
-        // (all at once, as the scenario can contain a %)
-        .arg( scenario, QString::number( MAX_KEYWORDS ), with_log ?
-            "Use the log given below: look at how it is really written, and check that the "
-            "keywords match its lines. Only suggest something which is not in it if its "
-            "absence matters (e.g. an error), and then add \"(로그에 없음)\" to the comment." :
+        "{\"keywords\": [{\"comment\": \"USB 연결 끊김 (Framework)\", "
+        "\"pattern\": \"USB_STATE=DISCONNECTED\\\\b\"}]}\n" )
+        // (all at once, as the event can contain a %)
+        .arg( event, QString::number( MAX_KEYWORDS ), with_log ?
+            "Use the log given below: look at how the event is really written, and check "
+            "that each keyword matches its lines and does not match lines about something "
+            "else. If the event is not in the log, suggest how it is usually written and add "
+            "\"(로그에 없음)\" to the comment." :
             "There is no log to look at: only use what you know to be written in the logs "
             "of Android and of its kernel, do not invent messages." )
         + ( previous_error.isEmpty() ? QString() :

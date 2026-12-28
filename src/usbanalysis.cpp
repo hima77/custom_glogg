@@ -320,6 +320,10 @@ QString occurrencesPrompt( const QString& scenario, const UsbTimeline& timeline,
         "and the framework which belong to it, with some margin at the end for the "
         "last lines of the framework. The same event logged by several layers is "
         "a single occurrence.\n"
+        "If the scenario says what was done just before (e.g. the device is unlocked), it "
+        "is a condition: start from it, and only return the occurrences for which the log "
+        "shows it. The screen is locked if the lines of the lane keyguard have "
+        "showing=true, unlocked if they have showing=false or keyguardGoingAway.\n"
         "If the scenario is about something which repeats, the whole repeated part "
         "is one occurrence.\n\n" );
 

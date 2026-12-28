@@ -1028,7 +1028,7 @@ void AbstractLogView::copy()
 {
     static QClipboard* clipboard = QApplication::clipboard();
 
-    clipboard->setText( selection_.getSelectedText( logData ) );
+    clipboard->setText( textToCopy() );
 }
 
 //
@@ -1127,6 +1127,24 @@ QList<int> AbstractLogView::getSelectedLines() const
 QString AbstractLogView::getSelection() const
 {
     return selection_.getSelectedText( logData );
+}
+
+QString AbstractLogView::textToCopy() const
+{
+    const QString text = getSelection();
+    if ( selection_.isPortion() || !timesVisible_ || !hasTimes() )
+        return text;
+
+    const QList<int> lines = selection_.getLines();
+    QStringList texts = text.split( '\n' );
+    if ( texts.size() != lines.size() )
+        return text;
+    for ( int i = 0; i < lines.size(); ++i ) {
+        const LineTime time = lineTime( lines[i] );
+        if ( time.valid && time.converted )
+            texts[i].prepend( QString( QChar( 0x2248 ) ) + time.toString() + " " );
+    }
+    return texts.join( "\n" );
 }
 
 void AbstractLogView::selectAll()
@@ -1382,7 +1400,7 @@ void AbstractLogView::updateGlobalSelection()
 
     // Updating it only for "non-trivial" (range or portion) selections
     if ( ! selection_.isSingleLine() )
-        clipboard->setText( selection_.getSelectedText( logData ),
+        clipboard->setText( textToCopy(),
                 QClipboard::Selection );
 }
 

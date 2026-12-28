@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 
+#include <QDateTime>
 #include <QHash>
 #include <QList>
 #include <QRegularExpression>
@@ -70,14 +71,25 @@ struct UsbLogEntry {
     QString message;        // text without the time and process
     // Repetition chosen by the user containing the line, e.g. G1 2/3
     QString repetition = QString();
+    // If the wall clock time is not known, it is between these ones (-1 if unknown, the
+    // first one can be the only one)
+    qint64 earliest = -1;
+    qint64 latest = -1;
+    // Used for the conversion, in UsbTimeline::anchors. -1 if there is none.
+    int anchor = -1;
 
     // Times are only comparable inside a group: 0 for wall clock times, 1 for
     // kernel times that could not be converted, 2 for the previous boot.
     int clockGroup() const;
     // Time in ms, in the clock of the group
-    double time() const { return hasWallTime ? wallTime : kernelTime * 1000; }
+    double time() const { return clockGroup() == 0 ? wallTime : kernelTime * 1000; }
     // Time to display to the user, converted times start with ≈
     QString displayTime( bool with_date = false ) const;
+    // When it was if the wall clock time is not known, e.g. 12-25 10:00 ~ 12-25 11:30.
+    // Can be empty.
+    QString possibleTime() const;
+    // All that is known, with the date
+    QString fullTime() const;
 };
 
 // The USB lines of a log.
@@ -124,6 +136,12 @@ class UsbLogParser
     // module, which is not in UsbLanes.
     void setTopic( const QRegularExpression& topic );
 
+    // Also keep the lines about the lock of the screen, if there are some about USB
+    void keepScreenLock() { screenLock_ = true; }
+
+    // Time zone to use if the log does not tell it (difference with UTC in ms)
+    void setDefaultZone( qint64 zone ) { defaultZone_ = zone; hasDefaultZone_ = true; }
+
     // The next lines are from another file about the same device
     void startFile( const QString& file );
     // Whether a dumpState / bugreport header has been found
@@ -135,8 +153,10 @@ class UsbLogParser
     UsbTimeline finish( const std::atomic<bool>* interrupted = nullptr );
 
   private:
-    // OtherLogcat is only used for the lines given to setLines()
-    enum class Section { Any, Ignored, Logcat, OtherLogcat, Kernel, UsbLog, LastKmsg };
+    // OtherLogcat is only used for the lines given to setLines(), and KernelTimes for
+    // the wall clock times written in it
+    enum class Section { Any, Ignored, Logcat, OtherLogcat, Kernel, KernelTimes, UsbLog,
+        LastKmsg };
 
     static Section sectionFromTitle( const QString& title );
     void addLogcat( qint64 line, const QString& text, bool use_for_clock = true );
@@ -144,6 +164,7 @@ class UsbLogParser
     void addUsbLog( qint64 line, const QString& text );
 
     void addKernelTime( LogClock* clock, double time, const QString& message );
+    void addUtcTimes();
     void setSection( qint64 line, Section section );
 
     LineClock lineClock_;
@@ -154,6 +175,13 @@ class UsbLogParser
     QString usbLogGroup_;
     LogClock clock_;
     LogClock previousClock_;
+    // Written in the kernel log. They are only used once we know all of them.
+    struct UtcTime { LogClock* clock; double kernel; QDate date; QString time; int ms; };
+    QList<UtcTime> utcTimes_;
+    qint64 defaultZone_ = 0;
+    bool hasDefaultZone_ = false;
+    // Header of the dumpState
+    QDateTime dumpTime_;
     qint64 lastWall_ = -1;
     // Last time of the current file
     qint64 fileWall_ = -1;
@@ -161,6 +189,8 @@ class UsbLogParser
     // To ignore what is repeated in several sections
     QSet<QString> seen_;
     QSet<QString> kept_;
+
+    bool screenLock_ = false;
 
     // Lane of a line for the topic, empty if it is not about it
     QString topicLane( const char* source, const QString& module, const QString& message ) const;
@@ -191,8 +221,13 @@ class UsbLogExtractor : public QThread
 
     // See UsbLogParser::setLines(). To be called before starting the thread.
     void setLines( const ChosenLines& lines );
+    // See UsbLogParser::keepScreenLock(). To be called before starting the thread.
+    void keepScreenLock() { screenLock_ = true; }
     // See UsbLogParser::setTopic(). To be called before starting the thread.
     void setTopic( const QRegularExpression& topic );
+    // Called by the thread for each line of the log itself
+    void setLineReader( std::function<void( qint64, const QString& )> reader )
+    { lineReader_ = reader; }
     // Called by the thread at the end, unless it is interrupted
     void setNextStep( std::function<void( const UsbTimeline& )> next_step )
     { nextStep_ = next_step; }
@@ -221,8 +256,10 @@ class UsbLogExtractor : public QThread
     std::atomic<bool> interrupted_;
     bool restricted_ = false;
     ChosenLines lines_;
+    bool screenLock_ = false;
     bool hasTopic_ = false;
     QRegularExpression topic_;
+    std::function<void( qint64, const QString& )> lineReader_;
     std::function<void( const UsbTimeline& )> nextStep_;
     UsbTimeline timeline_;
 };

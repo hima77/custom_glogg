@@ -160,8 +160,8 @@ namespace {
             html += "<tr><td>" + id + "</td><td>" + title + "</td><td>"
                 + k( "%1줄" ).arg( r.cycles.first().size() ) + "</td><td><b>" + k( "%1회" ).arg( r.count() ) + "</b></td><td>"
                 + repetitionDelays( r ).replace( " (", "<br>(" ) + "</td><td>"
-                + timeline.entries[r.first()].displayTime( true ) + "<br>~ "
-                + timeline.entries[r.last()].displayTime( true ) + "</td><td>"
+                + timeline.entries[r.first()].fullTime() + "<br>~ "
+                + timeline.entries[r.last()].fullTime() + "</td><td>"
                 + cyclePatterns( timeline, r ).join( "\n" ).toHtmlEscaped()
                     .replace( "\n", "<br>" )
                 + ( commented ? "</td><td>" + comments.value( i ).toHtmlEscaped() : QString() )
@@ -229,8 +229,8 @@ namespace {
             text += "| " + id + " | " + cell( title ) + " | "
                 + QString::number( r.cycles.first().size() ) + " | "
                 + QString::number( r.count() ) + " | " + repetitionDelays( r ) + " | "
-                + timeline.entries[r.first()].displayTime( true ) + " | "
-                + timeline.entries[r.last()].displayTime( true ) + " | "
+                + timeline.entries[r.first()].fullTime() + " | "
+                + timeline.entries[r.last()].fullTime() + " | "
                 + cell( cyclePatterns( timeline, r ).join( "\n" ) ).replace( "\n", "<br>" )
                 + ( commented ? " | " + cell( comments.value( i ) ) : QString() ) + " |\n";
             logs += id + ". " + title
@@ -241,7 +241,6 @@ namespace {
 
     // Write files in a new private directory. Returns its path, or an empty string
     // and sets the error.
-    struct OutputFile { QString name; QByteArray content; };
     QString saveFiles( const QString& name, const QList<OutputFile>& files, QString* error )
     {
         // The temporary directory can be shared with other users
@@ -282,6 +281,14 @@ namespace {
     }
 }
 
+QString reportStyle() { return STYLE; }
+QString reportTable() { return TABLE; }
+
+QString saveReportFiles( const QString& name, const QList<OutputFile>& files, QString* error )
+{
+    return saveFiles( name, files, error );
+}
+
 QString durationText( double ms )
 {
     return ms < 1000 ? QString::number( ms, 'f', 0 ) + " ms" :
@@ -293,37 +300,34 @@ QString AnalysisReport::clockDescription() const
 {
     int error = 0;
     bool converted = false;
-    double begin = -1, end = -1;
+    const LogClock::Anchor* best = nullptr;
     for ( const Step& step : result.steps ) {
         for ( int index : step.entries ) {
             const UsbLogEntry& entry = timeline.entries[index];
-            if ( entry.clockGroup() == 1 )
-                return k( "커널 시각을 시스템 로그 시각으로 환산할 기준점이 없어 "
-                        "커널 시각을 그대로 표시했습니다." );
+            if ( !entry.hasWallTime ) {
+                const QString possible = entry.possibleTime();
+                return ( entry.clockGroup() == 2 ?
+                        k( "이전 부팅의 커널 로그이고 실제 시각이 적힌 줄이 가까이 없어 " ) :
+                        k( "커널 시각을 시스템 로그 시각으로 환산할 기준점이 없어 " ) )
+                    + k( "커널 시각을 그대로 표시했습니다." )
+                    + ( possible.isEmpty() ? QString() :
+                            k( " 실제 시각의 범위: %1." ).arg( possible ) );
+            }
             if ( entry.clockGroup() == 2 )
-                return k( "이전 부팅의 커널 로그이므로 커널 시각을 그대로 표시했습니다." );
+                return k( "이전 부팅의 커널 로그이며, ≈는 커널 시각을 실제 시각으로 환산한 값입니다"
+                        "(오차 약 %1 ms)." ).arg( entry.error );
             if ( entry.source != UsbLogEntry::Logcat ) {
                 converted = true;
                 error = qMax( error, entry.error );
-                begin = ( begin < 0 ) ? entry.kernelTime : qMin( begin, entry.kernelTime );
-                end = qMax( end, entry.kernelTime );
+                // (!@Sync is the most reliable)
+                if ( entry.anchor >= 0 && ( !best
+                            || ( timeline.anchors[entry.anchor].sync && !best->sync ) ) )
+                    best = &timeline.anchors[entry.anchor];
             }
         }
     }
     if ( !converted )
         return k( "모든 시각은 시스템 로그(logcat)의 시각입니다." );
-
-    // The best anchor close to the steps
-    const LogClock::Anchor* best = nullptr;
-    for ( const LogClock::Anchor& anchor : timeline.anchors ) {
-        const auto distance = [&]( const LogClock::Anchor& a ) {
-            return a.kernel < begin ? begin - a.kernel :
-                a.kernel > end ? a.kernel - end : 0;
-        };
-        if ( !best || distance( anchor ) < distance( *best )
-                || ( distance( anchor ) == distance( *best ) && anchor.error < best->error ) )
-            best = &anchor;
-    }
 
     QString text = k( "≈는 커널 시각을 시스템 로그(logcat) 시각으로 환산한 값입니다"
             "(오차 약 %1 ms)." ).arg( error );
@@ -377,8 +381,8 @@ QString AnalysisReport::toHtml( bool links ) const
         + ( input.isEmpty() ? QString() : k( "입력 데이터: " ) + input.toHtmlEscaped() + "<br>" )
         + ( otherFiles().isEmpty() ? QString() :
                 k( "함께 사용한 로그: " ) + otherFiles().toHtmlEscaped() + "<br>" )
-        + k( "구간: " ) + timeline.entries[occurrence.first].displayTime( true ) + " ~ "
-        + timeline.entries[occurrence.last].displayTime( true ) + "<br>"
+        + k( "구간: " ) + timeline.entries[occurrence.first].fullTime() + " ~ "
+        + timeline.entries[occurrence.last].fullTime() + "<br>"
         + k( "분석 도구: " ) + tool.toHtmlEscaped() + "</p>\n";
     if ( !result.expected.isEmpty() ) {
         html += "<h3>" + k( "예상 시나리오" ) + "</h3><p>"
@@ -461,8 +465,8 @@ QString AnalysisReport::toMarkdown() const
         + ( input.isEmpty() ? QString() : k( "- 입력 데이터: " ) + input + "\n" )
         + ( otherFiles().isEmpty() ? QString() :
                 k( "- 함께 사용한 로그: " ) + otherFiles() + "\n" )
-        + k( "- 구간: " ) + timeline.entries[occurrence.first].displayTime( true ) + " ~ "
-        + timeline.entries[occurrence.last].displayTime( true ) + "\n"
+        + k( "- 구간: " ) + timeline.entries[occurrence.first].fullTime() + " ~ "
+        + timeline.entries[occurrence.last].fullTime() + "\n"
         + k( "- 분석 도구: " ) + tool + "\n\n"
         + expectedToMarkdown( timeline, result.expected )
         + k( "## 요약\n\n" ) + result.summary + "\n\n"
@@ -550,8 +554,8 @@ QList<RepetitionReport::Item> RepetitionReport::items() const
     QList<Item> result;
     const auto add = [&]( const Repetition& repetition, const QString& name ) {
         const auto period = [this]( int first, int last ) {
-            return timeline.entries[first].displayTime( true ) + " ~ "
-                + timeline.entries[last].displayTime( true );
+            return timeline.entries[first].fullTime() + " ~ "
+                + timeline.entries[last].fullTime();
         };
         Item item = { repetitionTitle( timeline, repetition ), cyclePatterns( timeline, repetition ),
             repetition.count(), period( repetition.first(), repetition.last() ),

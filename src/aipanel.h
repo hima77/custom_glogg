@@ -35,8 +35,10 @@
 #include "aicli.h"
 #include "keywordlist.h"
 #include "analysisreport.h"
+#include "faultdetector.h"
 #include "logsection.h"
 #include "repetitiontopic.h"
+#include "scenariolist.h"
 #include "usbanalysis.h"
 
 class QComboBox;
@@ -44,6 +46,7 @@ class QLabel;
 class QPlainTextEdit;
 class QToolButton;
 class LogData;
+class KeywordCounter;
 class ScenarioBox;
 
 // Process run in its own process group (on Unix), so that it can be stopped
@@ -113,7 +116,7 @@ class AiPanel : public QWidget
     void lineRequested( qint64 line );
     // The user wants to see these sections in the search results
     void sectionsRequested( const QList<LogSection>& sections, bool keep_results );
-    // The AI suggests these keywords to look for a scenario
+    // The AI suggests these keywords to look for an event
     void keywordsSuggested( const QList<Keyword>& keywords );
 
   protected:
@@ -136,6 +139,7 @@ class AiPanel : public QWidget
 
     void taskChanged();
     void inputChanged();
+    void topicChanged();
     void scenarioChosen( int index );
     void extractionProgressed( int percent );
     void extractionFinished();
@@ -145,10 +149,12 @@ class AiPanel : public QWidget
     void chooseAgain();
     // Look for the repetitions in the whole log, without AI
     void findLogRepetitions();
+    // Look for the watchdogs, panics and deadlocks in the whole log, without AI
+    void findFaults();
 
   private:
     // What is being done
-    enum class Phase { Idle, Question, Keywords, Extraction, Search, Choice, Analysis };
+    enum class Phase { Idle, Question, Keywords, Counting, Extraction, Search, Choice, Analysis };
 
     // What to do with the log
     enum class Task { Prompt, Scenario, TraceBack, Keywords };
@@ -173,11 +179,20 @@ class AiPanel : public QWidget
     // Ask for the keywords, with what was wrong the first time
     void askKeywords( const QString& previous_error = QString() );
     void keywordsReceived();
+    // Once we know how many lines each keyword finds, if we do
+    void showKeywords();
     // The answer cannot be used: ask again, once
     void retry( const QString& error );
 
     // Scenario
     void loadScenarios();
+    // Whether the list is about events
+    bool usesEvents() const { return task() == Task::Keywords; }
+    // What to ask for the scenario chosen, as only USB can be analysed as a scenario
+    QString scenarioPrompt( bool with_question ) const;
+    bool isUsbScenario() const;
+    // Last scenario chosen in the list
+    Scenario chosenScenario_;
     // The scenario is empty to trace it back from the log. If it has already been
     // searched in the same log, the user chooses among what was found, unless
     // search_again is set.
@@ -186,6 +201,9 @@ class AiPanel : public QWidget
     // Read the log, for a scenario or for the repetitions
     void startExtraction( std::shared_ptr<const LogData> log );
     void showRepetitions();
+    void showFaults();
+    // Ask the AI about a fault. Returns why it is not possible, if so.
+    QString explainFault( const Fault& fault );
     // Ask the AI for the current phase, with what was wrong the first time
     void askScenario( const QString& previous_error = QString() );
     void answerReceived();
@@ -215,11 +233,15 @@ class AiPanel : public QWidget
     QComboBox* inputBox_;
     // The input has been chosen by us, as the task needs one
     bool automaticInput_ = false;
+    // Scenarios, or events if the task is about them
+    QLabel* scenarioLabel_;
     ScenarioBox* scenarioBox_;
+    bool eventsListed_ = false;
     QToolButton* sequencesButton_;
     QToolButton* diagramButton_;
     QToolButton* stepsButton_;
     QToolButton* repetitionsButton_;
+    QToolButton* faultsButton_;
     // What the repetitions are about
     ScenarioBox* topicBox_;
     QList<RepetitionTopic> topics_;
@@ -248,14 +270,19 @@ class AiPanel : public QWidget
     // Current search of repetitions, null if there is none. It is filled by the thread.
     std::shared_ptr<RepetitionReport> repetitionReport_;
 
+    // Same for the faults
+    std::shared_ptr<FaultReport> faultReport_;
+
     // Current request of keywords
     struct KeywordRequest {
-        QString scenario;
+        QString event;
         AiCli::Context context;
         QString logFile;
         QString selection;
     };
     KeywordRequest keywordRequest_;
+    QList<Keyword> keywords_;
+    std::unique_ptr<KeywordCounter> counter_;
 
     // Current scenario
     std::unique_ptr<UsbLogExtractor> extractor_;

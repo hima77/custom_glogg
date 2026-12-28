@@ -103,6 +103,49 @@ TEST( ScenarioListTest, SupportsUtf8AndCp949 ) {
     }
 }
 
+TEST( ScenarioListTest, RecommendsTheScenariosOfTheModule ) {
+    const auto names = []( const QList<Scenario>& scenarios ) {
+        QStringList result;
+        for ( const Scenario& scenario : scenarios )
+            result << scenario.name;
+        return result;
+    };
+    const QString mtp = QString::fromUtf8( "PC에 MTP로 연결" );
+    const QStringList usb = names( ScenarioList::recommended( "USB", {} ) );
+    ASSERT_THAT( usb.contains( mtp ), Eq( true ) );
+    for ( const char* topic : { "Vibrator", "Battery", "Audio", "Wi-Fi", "Bluetooth", "Thermal" } )
+        for ( const QString& list : { QString( topic ), ScenarioList::eventsOf( topic ) } )
+            ASSERT_THAT( ScenarioList::recommended( list, {} ).size(), Ge( 3 ) );
+    ASSERT_THAT( ScenarioList::recommended( ScenarioList::eventsOf( "USB" ), {} ).size(), Ge( 3 ) );
+    ASSERT_THAT( ScenarioList::recommended( "Unknown", {} ).size(), Eq( 0 ) );
+
+    // Those of the file replace the ones of their module, and nothing is displayed twice
+    const auto file = ScenarioList::parse( ( mtp + "|x\n[battery]\na|b\n[Mine]\nc|d\n" ).toUtf8() );
+    ASSERT_THAT( file[0].module, Eq( QString() ) );
+    ASSERT_THAT( names( ScenarioList::recommended( "Battery", file ) ), Eq( QStringList{ "a" } ) );
+    ASSERT_THAT( names( ScenarioList::recommended( "Mine", file ) ), Eq( QStringList{ "c" } ) );
+    ASSERT_THAT( ScenarioList::recommended( "USB", file ).size(), Eq( usb.size() - 1 ) );
+}
+
+TEST( UsbLogParserTest, ScreenLockIsOnlyKeptIfNeeded ) {
+    const QStringList lock = {
+        "12-26 10:00:00.000  1000  2436  8200 V KeyguardServiceDelegate: "
+            "onShowingStateChanged: showing=false, userId=0, keyguardStateUserId=0",
+        "12-26 10:00:00.100  1000  2436  4981 I wm_set_keyguard_shown: [0,1,0,1,0,keyguardGoingAway]" };
+    const auto nb_entries = []( const QStringList& lines, bool keep ) {
+        UsbLogParser parser( 2026, "main.log" );
+        if ( keep )
+            parser.keepScreenLock();
+        for ( int i = 0; i < lines.size(); ++i )
+            parser.addLine( i, lines[i] );
+        return parser.finish().entries.size();
+    };
+    const QStringList with_usb = lock + QStringList{ uevent( "10:00:01.000", "CONNECTED" ) };
+    ASSERT_THAT( nb_entries( with_usb, false ), Eq( 1 ) );
+    ASSERT_THAT( nb_entries( with_usb, true ), Eq( 3 ) );
+    ASSERT_THAT( nb_entries( lock, true ), Eq( 0 ) );
+}
+
 //
 // Extraction and clock
 //
@@ -132,6 +175,112 @@ TEST( UsbLogParserTest, TimeIsNotConvertedWithoutAnchor ) {
     const auto timeline = parse( { dump()[7], dump()[11] } );
     ASSERT_THAT( timeline.entries.size(), Eq( 1 ) );
     ASSERT_THAT( timeline.entries[0].displayTime(), Eq( QString( "[180.100000]" ) ) );
+}
+
+TEST( UsbLogParserTest, OldKernelLinesUseTheTimesOfTheOtherSections ) {
+    const QString usb = "[%1] ccic notify: id=ID_USB src=CCIC dest=USB status=ATTACH_UFP";
+    const auto timeline = parse( {
+            "== dumpstate: 2026-12-26 10:00:00",
+            "Uptime: up 0 weeks, 1 days, 2 hours, 0 minutes,  load average: 3.47, 3.55, 2.75",
+            "------ SYSTEM PROPERTIES (getprop) ------",
+            "[persist.sys.timezone]: [Etc/GMT-9]",
+            "------ POWER DUMP (/proc/sec_pm_log/power_log) ------",
+            // (76 us, not 760 ms)
+            "[ 2000.000000] soc: suspend(2026-12-25 20:00:00.76049)",
+            "[ 2001.000000] soc: resume(2026-12-25 21:00:00.500000000)",
+            // The clock was not set yet
+            "[    5.000000] soc: suspend(2022-01-18 05:44:06.100000000)",
+            "------ USB LOG (/proc/usblog) ------",
+            "usblog CCIC EVENT: count=524 maxline=512",
+            /* 10 */ usb.arg( " 1990.000000" ),
+            /* 11 */ usb.arg( " 2010.000000" ),
+            /* 12 */ usb.arg( " 1000.000000" ),
+            "------ LAST KMSG (/proc/last_kmsg) ------",
+            /* 14 */ sent( "  100.000000", "CONNECTED" ),
+        } );
+    ASSERT_THAT( entryForLine( timeline, 10 )->fullTime(),
+            Eq( QString::fromUtf8( "≈12-26 04:59:50.000" ) ) );
+    ASSERT_THAT( entryForLine( timeline, 11 )->fullTime(),
+            Eq( QString::fromUtf8( "≈12-26 06:00:09.500" ) ) );
+    // Between the start of the kernel and the first known time
+    ASSERT_THAT( entryForLine( timeline, 12 )->fullTime(),
+            Eq( QString( "[1000.000000] (12-25 08:15 ~ 12-26 04:44)" ) ) );
+    ASSERT_THAT( entryForLine( timeline, 14 )->fullTime(),
+            Eq( QString( "[100.000000] (~ 12-25 08:00)" ) ) );
+}
+
+TEST( UsbLogParserTest, KernelLogAloneIsConvertedAcrossSuspends ) {
+    QStringList lines = {
+        "[  100.000000] [3: watchdog: 2874] !@Sync: 1 [2026-12-26 10:00:00.000]" };
+    for ( int time = 110; time <= 300; time += 10 ) {
+        if ( time == 200 )
+            lines << "[  199.000000] PM: suspend entry (deep)"
+                << "[  199.100000] Timekeeping suspended for 60.500 seconds"
+                << "[  199.200000] PM: suspend exit";
+        lines << sent( QString( "  %1.000000" ).arg( time ), "CONNECTED" );
+    }
+    const auto timeline = parse( lines );
+    ASSERT_THAT( timeline.entries.size(), Eq( 20 ) );
+    ASSERT_THAT( timeline.entries[8].displayTime(),
+            Eq( QString::fromUtf8( "≈10:01:30.000" ) ) );
+    ASSERT_THAT( timeline.entries.last().displayTime(),
+            Eq( QString::fromUtf8( "≈10:04:20.500" ) ) );
+    ASSERT_THAT( timeline.anchors[ timeline.entries.last().anchor ].source,
+            Eq( QString( "!@Sync" ) ) );
+
+    // The duration of the suspend is unknown
+    lines.removeAt( lines.indexOf( "[  199.100000] Timekeeping suspended for 60.500 seconds" ) );
+    ASSERT_THAT( parse( lines ).entries[8].hasWallTime, Eq( true ) );
+    ASSERT_THAT( parse( lines ).entries.last().hasWallTime, Eq( false ) );
+}
+
+TEST( UsbLogParserTest, LinesAfterAHoleAreNotConverted ) {
+    const auto timeline = parse( {
+            "[  100.000000] [3: watchdog: 2874] !@Sync: 1 [2026-12-26 10:00:00.000]",
+            sent( "  120.000000", "CONNECTED" ), sent( "  200.000000", "CONNECTED" ) } );
+    ASSERT_THAT( timeline.entries.size(), Eq( 2 ) );
+    ASSERT_THAT( timeline.entries[0].hasWallTime, Eq( true ) );
+    ASSERT_THAT( timeline.entries[1].hasWallTime, Eq( false ) );
+}
+
+TEST( UsbLogParserTest, PreviousBootIsConvertedWithItsOwnTimes ) {
+    QStringList lines = dump();
+    lines << "------ LAST KMSG (/proc/last_kmsg) ------"
+        << "[   90.000000] [3: watchdog: 2874] !@Sync: 1 [2026-12-25 08:00:00.000]"
+        << sent( "  100.500000", "CONNECTED" );
+    const auto timeline = parse( lines );
+    ASSERT_THAT( timeline.entries.last().clockGroup(), Eq( 2 ) );
+    ASSERT_THAT( timeline.entries.last().fullTime(),
+            Eq( QString::fromUtf8( "≈12-25 08:00:10.500" ) ) );
+}
+
+TEST( LogClockTest, SyncIsUsedBeforeACloserTime ) {
+    LogClock clock;
+    for ( int time = 100; time <= 300; time += 10 )
+        clock.addLine( time );
+    clock.addSync( 100.0, 1100000 );
+    // 40 ms later than expected
+    clock.addUtc( 290.0, 1290040, 10 );
+    clock.setZone( 0 );
+    clock.build();
+    ASSERT_THAT( clock.convert( 289.0 ).wall, Eq( 1289000 ) );
+    ASSERT_THAT( clock.anchors()[ clock.convert( 289.0 ).anchor ].sync, Eq( true ) );
+}
+
+TEST( LogClockTest, DefaultZoneIsOnlyUsedWithoutAnythingElse ) {
+    const qint64 hour = 3600 * 1000;
+    LogClock clock;
+    clock.addUtc( 50.0, 1000000, 10 );
+    clock.setDefaultZone( 9 * hour );
+    clock.build();
+    ASSERT_THAT( clock.convert( 51.0 ).wall, Eq( 1001000 + 9 * hour ) );
+
+    LogClock other;
+    other.addUtc( 50.0, 1000000, 10 );
+    other.addSync( 52.0, 1002000 + 2 * hour );
+    other.setDefaultZone( 9 * hour );
+    other.build();
+    ASSERT_THAT( other.zone(), Eq( 2 * hour ) );
 }
 
 TEST( UsbLogParserTest, RepeatedLinesAreIgnored ) {

@@ -27,10 +27,13 @@
 struct Scenario {
     QString name;           // displayed in the list
     QString description;    // given to the AI
+    // Topic of the repetitions it is recommended for, empty if it is always displayed
+    QString module;
 };
 
 // The scenarios are read from a text file next to the executable.
 // There is one scenario per line: name|description
+// Those after a line [module] are recommended for this module.
 namespace ScenarioList {
 
 QString fileName();
@@ -41,6 +44,12 @@ QList<Scenario> load();
 // Parse the content of the file. Invalid lines are ignored.
 // Both UTF-8 (with or without BOM) and CP949 are supported.
 QList<Scenario> parse( const QByteArray& content );
+
+// Scenarios to recommend for a module: those of the file for this module, or the built-in
+// ones if there is none. Those already displayed for all the modules are left out.
+// The events of a module, to look for with keywords, are in the module eventsOf( module ).
+QString eventsOf( const QString& module );
+QList<Scenario> recommended( const QString& module, const QList<Scenario>& from_file );
 
 }
 

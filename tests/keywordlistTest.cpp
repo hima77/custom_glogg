@@ -201,8 +201,8 @@ TEST( KeywordSuggestionTest, UnusableAnswersAreRefused ) {
 
 TEST( KeywordSuggestionTest, PromptDependsOnTheLog ) {
     const QString prompt = KeywordSuggestion::prompt( "MTP 100% %1", true );
-    ASSERT_TRUE( prompt.contains( "<scenario>\nMTP 100% %1\n</scenario>" ) );
-    ASSERT_TRUE( prompt.contains( "USB_STATE=\\\\w+" ) );
+    ASSERT_TRUE( prompt.contains( "<event>\nMTP 100% %1\n</event>" ) );
+    ASSERT_TRUE( prompt.contains( "USB_STATE=DISCONNECTED\\\\b" ) );
     ASSERT_TRUE( prompt != KeywordSuggestion::prompt( "MTP 100% %1", false ) );
     ASSERT_TRUE( KeywordSuggestion::prompt( "a", true, "bad JSON" ).contains( "bad JSON" ) );
 }

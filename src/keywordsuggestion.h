@@ -23,15 +23,15 @@
 
 #include "keywordlist.h"
 
-// Keywords suggested by an AI to look for a scenario in a log: prompt, and validation
+// Keywords suggested by an AI to find an event in a log: prompt, and validation
 // of the answer.
 namespace KeywordSuggestion {
 
-const int MAX_KEYWORDS = 15;
+const int MAX_KEYWORDS = 8;
 
 // The part of the log to use, if any, must be added to it. If it is not null,
 // previous_error is what was wrong in the previous answer.
-QString prompt( const QString& scenario, bool with_log,
+QString prompt( const QString& event, bool with_log,
         const QString& previous_error = QString() );
 
 // Return false and set the error if the answer cannot be used. Their comment starts
