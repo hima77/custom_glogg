@@ -317,7 +317,7 @@ TEST_F( AiPanelTest, FaultsAreFoundWithoutAiAndExplainedOnRequest ) {
     auto result = panel->findChild<QPlainTextEdit*>( "aiResult" );
     button( "aiFaults" )->click();
     ASSERT_TRUE( waitForEnd() );
-    ASSERT_TRUE( result->toPlainText().contains( "No watchdog, kernel panic or deadlock found" ) );
+    ASSERT_TRUE( result->toPlainText().contains( "No crash, ANR, watchdog, kernel panic, deadlock or low memory found" ) );
     ASSERT_TRUE( panel->findChildren<FaultWindow*>().isEmpty() );
 
     write( "log.txt", "[   10.000000] usb: ready\n"

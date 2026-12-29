@@ -225,8 +225,8 @@ AiPanel::AiPanel( TextProvider selection, TextProvider log_file,
     faultsButton_ = new QToolButton;
     faultsButton_->setObjectName( "aiFaults" );
     faultsButton_->setText( tr( "Faults" ) );
-    faultsButton_->setToolTip( tr( "Look for watchdogs, kernel panics and deadlocks in the "
-                "whole log, and explain them (without AI)" ) );
+    faultsButton_->setToolTip( tr( "Look for crashes, ANR, watchdogs, kernel panics, "
+                "deadlocks and low memory in the whole log, and explain them (without AI)" ) );
     topicBox_ = new ScenarioBox( [this]() { loadTopics(); } );
     topicBox_->setObjectName( "aiTopic" );
     topicBox_->setSizeAdjustPolicy( QComboBox::AdjustToContents );
@@ -1128,8 +1128,10 @@ void AiPanel::showFaults()
             appendResult( QString( "L%1 %2: %3\n" ).arg( reason.line + 1 )
                     .arg( reason.name, reason.value ) );
     };
+    for ( const QString& file : report->files )
+        appendResult( tr( "Also using %1" ).arg( file ) + "\n" );
     if ( report->faults.isEmpty() ) {
-        appendResult( tr( "No watchdog, kernel panic or deadlock found" ) + "\n" );
+        appendResult( tr( "No crash, ANR, watchdog, kernel panic, deadlock or low memory found" ) + "\n" );
         boot_reasons();
         endRun( tr( "No fault found" ) );
         return;
@@ -1143,8 +1145,8 @@ void AiPanel::showFaults()
         nb_certain += fault.certain;
         // (the window has all of them)
         if ( i < 10 )
-            appendResult( QString( "F%1 L%2 [%3] %4\n" ).arg( i + 1 ).arg( fault.line + 1 )
-                    .arg( fault.kindName(), fault.title ) );
+            appendResult( QString( "F%1 %2 [%3] %4\n" ).arg( QString::number( i + 1 ),
+                        fault.lineText(), fault.kindName(), fault.title ) );
     }
     boot_reasons();
     const QString summary = tr( "%1 faults found, %2 suspected" ).arg( nb_certain )
@@ -1173,16 +1175,21 @@ QString AiPanel::explainFault( const Fault& fault )
         return tr( "There is no AI tool" );
     const auto log = getLog_();
     // (it can have been reloaded)
-    if ( !log || log->getNbLine() <= fault.line )
+    if ( !log || ( fault.file.isEmpty() && log->getNbLine() <= fault.line ) )
         return tr( "The log has changed" );
 
     // The main lines first, in case all the others are too long
     QString text = "Main lines:\n";
     for ( const auto& line : fault.keyLines )
         text += "L" + QString::number( line.first + 1 ) + " " + line.second + "\n";
-    text += "\nExtract of the log:\n";
+    // (it can be from another file, given with the log)
+    if ( !fault.stack.isEmpty() )
+        text += "\nStack:\n" + fault.stack.join( "\n" ) + "\n";
+    const auto ranges = fault.file.isEmpty() ? fault.ranges : QList<QPair<qint64, qint64>>();
+    if ( !ranges.isEmpty() )
+        text += "\nExtract of the log:\n";
     qint64 next = 0;
-    for ( const auto& range : fault.ranges ) {
+    for ( const auto& range : ranges ) {
         for ( qint64 line = qMax( next, range.first ); line <= range.second
                 && line < log->getNbLine(); ++line ) {
             if ( line != next )
@@ -1241,7 +1248,11 @@ void AiPanel::startExtraction( std::shared_ptr<const LogData> log )
         const auto detector = std::make_shared<FaultDetector>();
         extractor_->setLineReader( [detector]( qint64 line, const QString& text ) {
             detector->addLine( line, text ); } );
-        extractor_->setNextStep( [detector, report]( const UsbTimeline& timeline ) {
+        UsbLogExtractor* const extractor = extractor_.get();
+        const QString log_file = getLogFile_();
+        extractor_->setNextStep( [detector, report, extractor, log_file]( const UsbTimeline& timeline ) {
+            report->files = addAnrFiles( detector.get(), log_file,
+                    [extractor]() { return extractor->isInterrupted(); } );
             detector->finish( timeline.clock );
             report->faults = detector->faults();
             report->bootReasons = detector->bootReasons();

@@ -537,13 +537,15 @@ FaultWindow::FaultWindow( const FaultReport& report, const QString& directory,
         const Fault& fault = faults_[i];
         auto row = new QTreeWidgetItem( list_, { "F" + QString::number( i + 1 ), fault.kindName(),
                 fault.certain ? tr( "Found" ) : tr( "Suspected" ), fault.timeText(),
-                QString::number( fault.line + 1 ), QString::number( fault.count ),
+                fault.file.isEmpty() ? QString::number( fault.line + 1 ) : fault.lineText(),
+                QString::number( fault.count ),
                 fault.modules.join( ", " ), fault.title } );
         row->setToolTip( 6, row->text( 6 ) );
         row->setToolTip( 7, fault.title );
     }
     for ( int column = 0; column < list_->columnCount() - 1; ++column )
         list_->resizeColumnToContents( column );
+    list_->setColumnWidth( 4, qMin( list_->columnWidth( 4 ), 200 ) );
     list_->setColumnWidth( 6, qMin( list_->columnWidth( 6 ), 300 ) );
 
     auto browser = new ReportBrowser( QString() );
@@ -558,7 +560,11 @@ FaultWindow::FaultWindow( const FaultReport& report, const QString& directory,
                     + FaultReport::toHtml( faults_[index], index + 1, true ) + "</body></html>" );
     } );
     connect( list_, &QTreeWidget::itemDoubleClicked, this, [this]( QTreeWidgetItem* item ) {
-        emit lineRequested( faults_[list_->indexOfTopLevelItem( item )].line ); } );
+        const Fault& fault = faults_[list_->indexOfTopLevelItem( item )];
+        // (only the log itself is displayed)
+        if ( fault.file.isEmpty() )
+            emit lineRequested( fault.line );
+    } );
     list_->setToolTip( tr( "Double-click to see the line in the log" ) );
 
     auto explain = new QPushButton( tr( "Explain with AI" ) );
@@ -581,11 +587,16 @@ FaultWindow::FaultWindow( const FaultReport& report, const QString& directory,
         for ( int i = 0; i < faults_.size(); ++i ) {
             if ( !list_->topLevelItem( i )->isSelected() )
                 continue;
+            const Fault& fault = faults_[i];
             QList<qint64> lines;
-            for ( const auto& line : faults_[i].keyLines )
-                if ( lines.isEmpty() || lines.last() != line.first )
+            QList<OtherFileLine> others;
+            for ( const auto& line : fault.keyLines ) {
+                if ( !fault.file.isEmpty() )
+                    others << OtherFileLine{ fault.file, line.first, line.second, fault.time };
+                else if ( lines.isEmpty() || lines.last() != line.first )
                     lines << line.first;
-            sections << LogSection{ "F" + QString::number( i + 1 ), { lines }, { {} } };
+            }
+            sections << LogSection{ "F" + QString::number( i + 1 ), { lines }, { others } };
         }
         if ( sections.isEmpty() )
             return;

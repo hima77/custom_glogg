@@ -207,7 +207,7 @@ AI가 USB 로그에서 의미 있는 동작 구간을 최대 15개 찾습니다.
     열린 로그에 없는 줄이므로 눌러도 메인 창은 이동하지 않고, 표시(mark)할 수 없습니다. AI 분석에는 `Input`을 `Search results`로 고르면 함께 쓰입니다.
 * USB 연결은 로그가 조금씩 달라도 60초 이내 간격으로 3회 이상 끊기면 `USB 연결 끊김/재연결`로 표시합니다.
 
-### Watchdog, kernel panic, deadlock 찾기
+### Crash, ANR, watchdog, kernel panic, deadlock 찾기
 
 `Faults` 버튼은 열린 로그 전체에서 아래 문제를 찾아 원인과 의미를 설명합니다. AI를 쓰지 않으므로 로그가 외부로 전송되지 않습니다.
 
@@ -215,10 +215,17 @@ AI가 USB 로그에서 의미 있는 동작 구간을 최대 15개 찾습니다.
 |---|---|---|
 | Kernel panic | `Kernel panic`, Oops, `BUG`, KASAN, SError | 오류의 의미, 접근한 주소의 의미(NULL, 해제된 메모리 등), 실패한 함수(pc/lr), 실행 중이던 프로세스, call trace, 의심 모듈 |
 | Watchdog | Framework의 `WATCHDOG KILLING SYSTEM PROCESS`와 예비 경고, 커널의 soft/hard lockup, RCU stall, watchdog bark/bite | 멈춘 스레드나 CPU, 기다리던 lock, 의심 모듈 |
+| App crash | `FATAL EXCEPTION`, `am_crash`, `DROPBOX`의 crash 기록 | 예외의 의미, 실제 원인인 마지막 `Caused by`, 앱 코드의 첫 위치(파일:줄) |
+| Native crash | `Fatal signal`, `DEBUG`의 backtrace, tombstone 파일 | signal과 주소의 의미, abort message, 시스템 라이브러리를 제외한 첫 `.so`와 함수 |
+| ANR | `ANR in`, `am_anr`, ANR 파일 | 응답하지 못한 종류(입력, broadcast, service 등), 그때 main thread가 하던 일(lock, binder, idle 등)과 위치 |
+| Low memory | 사용 중이던 프로세스의 강제 종료(`lmkd`, 커널 OOM) | 종료된 프로세스와 중요도(`oom_score_adj`), 확보한 메모리 |
 | Deadlock | 스레드 덤프(ANR 파일)에서 서로 기다리는 스레드, 커널 hung task, lockdep 경고, 1초 이상의 `Long monitor contention` | 스레드별로 기다리는 lock과 위치, 잡고 있는 lock과 위치(파일:줄), 의심 모듈 |
 
 * `Found`는 로그에 분명히 나온 것, `Suspected`는 가능성만 있는 것입니다. 예를 들어 lock을 오래 기다렸지만 서로 기다리는 관계가 보이지 않으면 `Suspected`입니다.
 * 의심 모듈은 stack과 lock에 나온 이름으로 추정한 것입니다.
+* dumpState를 열면 같은 폴더의 `anr_*` 파일(최근 20개, 각 50MB까지)도 자동으로 함께 분석합니다. 같은 ANR이 로그에도 있으면 하나로 합치고, 파일에만 있으면 줄 번호를 `파일 이름:줄`로 표시합니다. 이 줄은 열린 로그에 없으므로 눌러도 이동하지 않습니다.
+* 같은 문제가 여러 곳(main, crash, events 버퍼 등)에 있으면 한 번만 표시합니다.
+* `oom_score_adj`가 900 이상인 백그라운드 앱의 종료는 정상 동작이므로 `Low memory`로 표시하지 않습니다.
 * 재부팅 기록(`KP`, `DP`)과 `ro.boot.bootreason`에 panic이나 watchdog이 있으면 함께 표시합니다.
 * logcat에는 lock의 이름과 잡은 위치가 모두 나오지 않는 경우가 많습니다. 같은 시각의 ANR 파일(`/data/anr`)을 열고 `Faults`를 누르면 정확한 위치를 볼 수 있습니다.
 * 목록을 더블클릭하거나 줄 번호를 누르면 메인 창이 그 줄로 이동합니다. `Add to search results`는 선택한 문제의 주요 로그를 검색 결과에 추가합니다.
@@ -330,7 +337,7 @@ AI가 USB 로그에서 의미 있는 동작 구간을 최대 15개 찾습니다.
 Linux 빌드는 호스트에 Qt5와 Boost가 없으면 Docker를 사용합니다.
 `scenario.txt`와 `repetition.txt`도 실행 파일 옆에 복사합니다. 이미 있으면 고친 내용을 지키기 위해 덮어쓰지 않습니다.
 
-## 진행 상황 (2026-12-29 기준)
+## 진행 상황 (2026-12-30 기준)
 
 원본 glogg에 추가하거나 고친 내용입니다.
 
@@ -351,7 +358,7 @@ Linux 빌드는 호스트에 Qt5와 Boost가 없으면 Docker를 사용합니다
 | 반복 구간을 검색 결과에 추가 (회차 선택, `sfslog`의 줄 포함) | 완료 | `src/logsection.h`, `src/analysisview.*`, `src/filteredview.*`, `src/data/logfiltereddata.*` |
 | 추가한 반복 구간을 회차 표시와 함께 AI 분석에 사용 | 완료, 실제 AI의 회차 비교는 미확인 | `src/crawlerwidget.*`, `src/usbanalysis.*`, `src/aicli.*` |
 | 검색 결과에서 줄 빼기 | 완료 | `src/filteredview.*`, `src/data/logfiltereddata.*` |
-| Watchdog, kernel panic, deadlock 찾기와 설명 | 완료, 실제 panic/watchdog 로그와 실제 AI로는 미확인 | `src/faultdetector.*`, `src/analysisview.*`, `src/aipanel.*` |
+| Crash, ANR, watchdog, kernel panic, deadlock, 메모리 부족 찾기와 설명 | 완료, 실제 로그로는 ANR과 lock 대기만 확인, 실제 AI로는 미확인 | `src/faultdetector.*`, `src/analysisview.*`, `src/aipanel.*` |
 | 로그에서 시퀀스 역추적, 예상 시나리오 | 완료 | `src/usbanalysis.*`, `src/aipanel.*` |
 | 이벤트에 대한 추천 키워드 생성, 키워드별 줄 수 표시 | 완료, 로그를 지정한 실제 AI 실행은 미확인 | `src/keywordsuggestion.*`, `src/keywordcounter.*`, `src/aipanel.*` |
 | 키워드 파일 로딩/저장/검색 (최대 20개 동시 검색, 키워드별 색) | 완료 | `src/keywordlist.*`, `src/keywordpanel.*`, `src/keywordhighlighter.*` |
@@ -372,13 +379,13 @@ Linux 빌드는 호스트에 Qt5와 Boost가 없으면 Docker를 사용합니다
 
 확인한 것:
 
-* 단위 테스트 156개와 통합 테스트 27개(검색 결과 순서와 복사 5개, QuickFind 입력 4개, 여러 구간 분석 3개, 추천 시나리오 1개, 키워드 줄 수 1개, `Faults` 1개 포함) 통과, Linux와 Windows 빌드 성공
+* 단위 테스트 163개와 통합 테스트 27개(검색 결과 순서와 복사 5개, QuickFind 입력 4개, 여러 구간 분석 3개, 추천 시나리오 1개, 키워드 줄 수 1개, `Faults` 1개 포함) 통과, Linux와 Windows 빌드 성공
 * 실제 dumpState와 `sfslog`로 Claude Code 분석을 실행하여 리포트의 로그가 원본과 같은지 비교
 * 실제 dumpState(약 265만 줄)에서 키워드 20개 동시 검색: 약 5초(5개는 약 2초), 찾은 줄 수는 `grep`과 같음
 * 실제 dumpState와 `sfslog`에서 관점별 반복 찾기: 관점마다 약 6~10초. 찾은 반복은 `USB` 28개, `Vibrator` 67개, `Battery` 167개, `Audio` 44개, `Bluetooth` 165개, `Thermal` 13개이고, `Wi-Fi`와 `All`은 200개를 넘어 일부 생략
 * "USB 연결 끊김" 이벤트의 추천 키워드를 실제 Claude Code로 한 번 생성(`No log`): 6개 중 3개가 실제 dumpState의 줄과 맞음
 * 실제 dumpState(약 265만 줄)에서 키워드 8개의 줄 수 세기: 약 2초, 확인한 2개의 줄 수는 `grep`과 같음
-* 실제 dumpState(약 265만 줄)에서 `Faults`: 1초 이상의 lock 대기 2건(77초, 115초)을 찾고 잘못 찾은 watchdog이나 panic은 없음. 찾는 데 걸린 시간은 약 1.6초(로그 읽기 제외)
+* 실제 dumpState(약 265만 줄)에서 `Faults`: 1초 이상의 lock 대기 2건(77초, 115초)을 찾고, ANR 1건은 로그와 같은 폴더의 ANR 파일에 모두 있어 하나로 표시. 잘못 찾은 crash, watchdog, panic은 없고, 정상인 백그라운드 앱 종료 103건은 표시하지 않음. 찾는 데 걸린 시간은 약 1.8초(로그 읽기 제외)
 
 아직 확인하지 못한 것과 한계:
 
@@ -386,7 +393,7 @@ Linux 빌드는 호스트에 Qt5와 Boost가 없으면 Docker를 사용합니다
 * Codex는 로그인이 만료되어 실제 분석을 실행해 보지 않음
 * 추가한 반복 구간을 회차별로 비교하는 질문과, 로그를 지정한 추천 키워드 생성은 AI에 보내는 내용까지만 확인했고 실제 AI의 답은 확인하지 않음
 * 여러 구간을 골라 분석하는 기능은 가짜 AI 프로그램으로만 확인하고, 실제 AI로는 실행하지 않음
-* watchdog, kernel panic, deadlock은 실제 로그가 없어 표준 형식대로 만든 로그로만 확인함. 제조사가 형식을 바꾼 로그는 찾지 못할 수 있음
+* crash, watchdog, kernel panic, deadlock, 사용 중이던 앱의 메모리 부족 종료는 실제 로그가 없어 표준 형식대로 만든 로그로만 확인함. 제조사가 형식을 바꾼 로그는 찾지 못할 수 있음
 * `USB 연결 끊김/재연결` 반복은 해당하는 실제 로그가 없어 단위 테스트로만 확인
 * `USB`가 아닌 관점은 단어로 줄을 고르므로 관계없는 모듈의 반복이 섞일 수 있고, 커널 로그의 모듈 이름은 추정한 것임
 * 확인에 사용한 로그에는 분석 구간의 USB HAL 로그가 없어, HAL 레인은 다른 모듈의 로그로 추정하거나 비어 있음

@@ -19,6 +19,9 @@
 
 #include <algorithm>
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QMap>
 #include <QRegularExpression>
 
@@ -164,13 +167,116 @@ const Reason* findReason( const QString& text )
 }
 }
 
+namespace {
+// The processes write a crash in several lines, among the ones of the others
+const qint64 MAX_CRASH_LINES = 2000;
+// Same problem written at two places (ms)
+const qint64 MAX_SAME_TIME = 10 * 60 * 1000;
+// Scores of the applications in the background without any service, killed first by
+// lmkd. It is normal.
+const int CACHED_SCORE = 900;
+const int PERCEPTIBLE_SCORE = 200;
+
+const Reason EXCEPTIONS[] = {
+    { "NullPointerException", "null인 객체의 메서드나 필드를 사용했습니다.", "아래 위치에서 null이 될 수 있는 변수와, 초기화 전이나 정리 후에 호출되는 경우를 확인하세요." },
+    { "OutOfMemoryError", "앱이 사용할 수 있는 메모리(heap)를 모두 썼거나 스레드를 더 만들 수 없습니다.", "heap dump로 메모리 누수와 큰 bitmap을 확인하세요. 메시지에 pthread_create가 있으면 스레드 수를 확인하세요. 표시된 위치는 마지막에 실패한 곳일 뿐 원인이 아닐 수 있습니다." },
+    { "StackOverflowError", "함수가 끝없이 자신을 다시 호출하여 stack이 넘쳤습니다.", "stack에서 반복되는 함수를 확인하세요." },
+    { "ForegroundServiceDidNotStartInTimeException|did not then call Service.startForeground", "startForegroundService()로 시작한 서비스가 제한 시간 안에 startForeground()를 호출하지 않았습니다.", "서비스의 onCreate/onStartCommand에서 바로 startForeground()를 호출하는지, main thread가 막혀 있었는지 확인하세요." },
+    { "DeadSystemException|DeadSystemRuntimeException", "system_server가 종료되어 앱도 함께 종료되었습니다. 이 앱의 문제가 아닙니다.", "같은 시각의 system_server crash나 watchdog을 확인하세요." },
+    { "DeadObjectException", "호출하던 상대 프로세스가 이미 종료되었습니다.", "같은 시각에 종료된 프로세스를 확인하고, 호출하는 쪽에서 예외를 처리하세요." },
+    { "TransactionTooLargeException", "binder로 보낸 데이터가 너무 큽니다(프로세스당 약 1MB).", "Intent, Bundle, onSaveInstanceState에 넣는 데이터의 크기를 확인하세요." },
+    { "SecurityException", "필요한 권한이 없거나 허용되지 않은 호출입니다.", "메시지에 나온 권한의 선언과 허용 여부, 호출한 uid를 확인하세요." },
+    { "BadTokenException", "이미 닫힌 화면(Activity)에 창이나 dialog를 표시하려고 했습니다.", "표시하기 전에 Activity가 종료 중인지 확인하세요." },
+    { "NotFoundException", "resource나 항목을 찾지 못했습니다.", "메시지의 ID와 해당 설정(언어, 화면 밀도)의 resource를 확인하세요." },
+    { "NoSuchMethodError|NoSuchFieldError|ClassNotFoundException|NoClassDefFoundError|AbstractMethodError", "실행 시 클래스나 메서드가 없습니다. 함께 빌드한 버전과 단말의 버전이 다르거나, 코드 축소(R8)로 지워졌을 수 있습니다.", "라이브러리와 framework의 버전, proguard 규칙을 확인하세요." },
+    { "UnsatisfiedLinkError", "native 라이브러리나 그 안의 함수를 찾지 못했습니다.", "ABI에 맞는 .so가 설치되었는지와 JNI 함수 이름을 확인하세요." },
+    { "NetworkOnMainThreadException", "main thread에서 네트워크를 사용했습니다.", "네트워크 호출을 다른 스레드로 옮기세요." },
+    { "ConcurrentModificationException", "목록을 읽는 동안 다른 코드가 그 목록을 수정했습니다.", "같은 목록을 여러 스레드에서 쓰는지와, 반복문 안에서 수정하는지 확인하세요." },
+    { "IndexOutOfBoundsException|ArrayIndexOutOfBounds", "배열이나 목록의 범위를 벗어났습니다.", "메시지의 index와 크기, 그 사이에 크기가 바뀌는지 확인하세요." },
+    { "ClassCastException", "객체를 다른 종류로 바꾸려고 했습니다.", "메시지에 나온 두 클래스를 확인하세요." },
+    { "SQLite", "데이터베이스 오류입니다.", "저장 공간, 파일 손상, 닫힌 뒤의 사용을 확인하세요." },
+    { "IllegalStateException", "그 시점에 허용되지 않는 호출입니다. 순서가 틀렸거나 이미 종료된 상태일 수 있습니다.", "메시지와 그 객체의 상태(시작 전, 종료 후)를 확인하세요." },
+    { "IllegalArgumentException", "잘못된 값을 전달했습니다.", "메시지에 나온 값이 어디에서 왔는지 확인하세요." },
+};
+
+const Reason SIGNALS[] = {
+    { "SIGSEGV", "접근할 수 없는 메모리 주소를 사용했습니다.", "표시된 함수에서 사용하는 포인터와 해제 시점을 확인하세요." },
+    { "SIGABRT", "프로그램이 스스로 중단했습니다(abort). 검사 실패(assert, CHECK), 처리되지 않은 C++ 예외, 깨진 메모리 발견 등이 원인입니다.", "Abort message와 abort를 호출한 함수를 확인하세요." },
+    { "SIGBUS", "정렬되지 않은 주소이거나, 메모리에 연결한 파일이 잘려 읽을 수 없습니다.", "mmap한 파일의 크기와 저장 장치 오류를 확인하세요." },
+    { "SIGFPE", "0으로 나누는 것 같은 잘못된 계산입니다.", "나누는 값을 확인하세요." },
+    { "SIGILL", "실행할 수 없는 명령입니다. 실행하면 안 되는 위치(__builtin_unreachable 등)에 도달했거나 코드가 깨졌을 수 있습니다.", "표시된 함수의 마지막 부분을 확인하세요." },
+    { "SIGTRAP", "코드에 넣은 검사(sanitizer, CFI, fdsan 등)가 실패하여 중단했습니다.", "Abort message와 표시된 함수를 확인하세요." },
+    { "SIGSYS", "허용되지 않은 system call을 사용했습니다(seccomp).", "Cause에 나온 system call 번호를 확인하세요." },
+};
+
+const Reason ANR_REASONS[] = {
+    { "no focused window|does not have a focused window", "입력을 받을 창이 제때 준비되지 않았습니다. 앱 시작이나 화면 전환이 늦어졌을 수 있습니다.", "앱의 onCreate/onResume에서 오래 걸리는 작업과 창 전환 로그를 확인하세요." },
+    { "Input dispatching timed out|not responding\\. Waited", "터치나 키 입력을 앱이 제한 시간(보통 5초) 안에 처리하지 못했습니다.", "main thread가 그 시간에 무엇을 하고 있었는지 확인하세요." },
+    { "Broadcast of|executing broadcast", "앱이 broadcast를 제한 시간(보통 foreground 10초, background 60초) 안에 처리하지 못했습니다.", "해당 BroadcastReceiver의 onReceive와 goAsync() 뒤의 finish() 호출을 확인하세요." },
+    { "startForeground", "서비스가 제한 시간 안에 startForeground()를 호출하지 않았습니다.", "서비스의 onCreate/onStartCommand를 확인하세요." },
+    { "[Ee]xecuting service|[Ss]ervice", "서비스의 시작이나 종료 처리가 제한 시간(보통 foreground 20초, background 200초) 안에 끝나지 않았습니다.", "해당 서비스의 onCreate, onStartCommand, onDestroy를 확인하세요." },
+    { "[Pp]rovider", "ContentProvider가 제한 시간 안에 응답하지 않았습니다.", "provider의 query와 시작 과정을 확인하세요." },
+    { "[Jj]ob", "JobService가 제한 시간 안에 응답하지 않았습니다.", "onStartJob/onStopJob에서 오래 걸리는 작업을 확인하세요." },
+};
+
+template <int N> const Reason* findIn( const Reason ( &reasons )[N], const QString& text )
+{
+    for ( const Reason& reason : reasons )
+        if ( QRegularExpression( reason.pattern ).match( text ).hasMatch() )
+            return &reason;
+    return nullptr;
+}
+
+template <int N> bool explain( const Reason ( &reasons )[N], const QString& text, Fault* fault )
+{
+    const Reason* reason = findIn( reasons, text );
+    if ( reason ) {
+        fault->meaning << k( reason->meaning );
+        fault->checks << k( reason->check );
+    }
+    return reason != nullptr;
+}
+
+// Whether a Java frame is one of the platform, which only calls the others
+bool isPlatformFrame( const QString& frame )
+{
+    static const QRegularExpression platform( "^(?:java|javax|kotlin|kotlinx|dalvik|libcore|sun|jdk"
+            "|android|androidx|com\\.android\\.internal)\\." );
+    return platform.match( frame ).hasMatch();
+}
+
+void addKeyLine( Fault* fault, qint64 line, const QString& text )
+{
+    if ( fault->keyLines.size() < MAX_KEY_LINES && ( fault->keyLines.isEmpty()
+                || fault->keyLines.last().first != line ) )
+        fault->keyLines << qMakePair( line, text );
+}
+
+void setDetail( Fault* fault, const QString& name, const QString& value, qint64 line )
+{
+    for ( const Fault::Detail& detail : fault->details )
+        if ( detail.name == name )
+            return;
+    if ( !value.isEmpty() )
+        fault->details << Fault::Detail{ name, value, line };
+}
+}
+
 //
 // Fault
 //
 
 QString Fault::kindName() const
 {
-    return kind == Watchdog ? "Watchdog" : kind == Panic ? "Kernel panic" : "Deadlock";
+    switch ( kind ) {
+        case Watchdog: return "Watchdog";
+        case Panic: return "Kernel panic";
+        case Deadlock: return "Deadlock";
+        case Crash: return "App crash";
+        case NativeCrash: return "Native crash";
+        case Anr: return "ANR";
+        default: return "Low memory";
+    }
 }
 
 QString Fault::timeText() const
@@ -178,6 +284,11 @@ QString Fault::timeText() const
     if ( time.valid )
         return ( time.converted ? k( "≈" ) : QString() ) + time.toString();
     return time.kernel >= 0 ? QString( "[%1]" ).arg( time.kernel, 0, 'f', 6 ) : QString();
+}
+
+QString Fault::lineText() const
+{
+    return ( file.isEmpty() ? "L" : file + ":" ) + QString::number( line + 1 );
 }
 
 //
@@ -198,10 +309,9 @@ void FaultDetector::addLine( qint64 line, const QString& text )
         return;
 
     if ( text.startsWith( "------ " ) && text.trimmed().endsWith( " ------" ) ) {
-        closeIncident();
-        closeWatchdog();
-        closeProcess();
+        closeAll();
         section_ = text;
+        dumpState_ = true;
         return;
     }
 
@@ -225,6 +335,29 @@ void FaultDetector::addLine( qint64 line, const QString& text )
 
     if ( addThreadLine( line, text ) )
         return;
+    if ( first == '*' && text.startsWith( "*** *** ***" ) ) {
+        // File of /data/tombstones
+        startNative( line, text, true );
+        return;
+    }
+    if ( inNative_ && nativeRaw_ ) {
+        readNative( line, text, text );
+        return;
+    }
+    if ( first.isDigit() && section_.contains( "DROPBOX" ) ) {
+        static const QRegularExpression entry( "^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d \\w+" );
+        const auto match = entry.match( text );
+        if ( match.hasMatch() ) {
+            closeCrash();
+            if ( match.captured().endsWith( "_crash" ) && !match.captured().endsWith( "native_crash" ) )
+                startCrash( line, text, true );
+            return;
+        }
+    }
+    if ( inCrash_ && crashRaw_ ) {
+        readCrash( line, text, text );
+        return;
+    }
     if ( first.isDigit() ) {
         if ( text.contains( "|    ON    |" ) )
             addReset( line, text );
@@ -242,6 +375,11 @@ void FaultDetector::addLine( qint64 line, const QString& text )
         watchdog_.keyLines << qMakePair( line, text );
         watchdogCopy_ = true;
         closeWatchdog();
+        return;
+    }
+    if ( text.startsWith( "Subject: " ) ) {
+        anrTraces_ = line;
+        anrSubject_ = text.mid( 9 );
         return;
     }
     // Console without any time
@@ -278,6 +416,8 @@ void FaultDetector::addKernel( qint64 line, const QString& text, double time,
         closeIncident();
 
     const QString message = raw_message.trimmed();
+    if ( message.contains( "illed process " ) )
+        addKill( line, text, message );
     // (there can be millions of lines)
     static const QRegularExpression may_match( "panic|Unable to|Internal error|BUG|Oops|Bad mode|SError"
             "|overflow|Unhandled|Insufficient|LOCKUP|stall|[Ww]atchdog|softdog|blocked|WARNING: |Initiating" );
@@ -636,16 +776,81 @@ void FaultDetector::addLogcat( qint64 line, const QString& text )
     const bool may_match = text.contains( "atchdog" ) || text.contains( "WATCHDOG" );
     if ( inWatchdog_ && !may_match && line - watchdogLast_ > 2000 )
         closeWatchdog();
-    if ( !may_match && !text.contains( "monitor contention" ) )
+    if ( inCrash_ && line - crashLast_ > MAX_CRASH_LINES )
+        closeCrash();
+    if ( inNative_ && line - nativeLast_ > MAX_CRASH_LINES )
+        closeNative();
+    if ( inAnr_ && line - anrLast_ > MAX_CRASH_LINES )
+        closeAnr();
+    // (there can be millions of lines)
+    if ( !may_match && !text.contains( "monitor contention" ) && !text.contains( "AndroidRuntime" )
+            && !text.contains( "oom_score_adj" ) && !text.contains( "Fatal signal" )
+            && !text.contains( " am_anr" ) && !text.contains( " am_crash" )
+            && !text.contains( " DEBUG" ) && !text.contains( ": ANR in " )
+            && !( inAnr_ && text.contains( "ActivityManager" ) ) )
         return;
 
-    static const QRegularExpression regexp( "^[-\\d]+ (?:\\(GMT[^)]*\\) )?\\d\\d:\\d\\d:\\d\\d\\.\\d+\\s+(?:\\S+\\s+)?\\d+\\s+(\\d+)\\s+"
+    static const QRegularExpression regexp( "^[-\\d]+ (?:\\(GMT[^)]*\\) )?\\d\\d:\\d\\d:\\d\\d\\.\\d+\\s+(?:\\S+\\s+)?(\\d+)\\s+(\\d+)\\s+"
             "[VDIWEFS]\\s+(.*?)\\s*: (.*)$" );
     const auto match = regexp.match( text );
     if ( !match.hasMatch() )
         return;
-    const QString tag = match.captured( 2 );
-    const QString message = match.captured( 3 );
+    const QString tag = match.captured( 3 );
+    const QString message = match.captured( 4 );
+
+    if ( tag == "AndroidRuntime" ) {
+        if ( message.contains( "FATAL EXCEPTION" ) ) {
+            startCrash( line, text, false );
+            crashPid_ = match.captured( 1 );
+        }
+        else if ( inCrash_ && !crashRaw_ && crashPid_ == match.captured( 1 ) ) {
+            readCrash( line, text, message );
+        }
+        return;
+    }
+    if ( message.startsWith( "Fatal signal " ) || tag == "DEBUG" ) {
+        // (both are about the same process, if there are no frames yet)
+        if ( tag != "DEBUG" || ( message.startsWith( "*** *** ***" )
+                    && !( inNative_ && nativeFrames_.isEmpty() ) ) )
+            startNative( line, text, false );
+        if ( inNative_ )
+            readNative( line, text, message );
+        return;
+    }
+    if ( tag == "am_anr" || tag == "am_crash" ) {
+        addEvent( line, text, tag, message );
+        return;
+    }
+    if ( tag == "ActivityManager" && message.startsWith( "ANR in " ) ) {
+        closeAnr();
+        inAnr_ = true;
+        anr_ = Fault();
+        anr_.kind = Fault::Anr;
+        anr_.line = anrLast_ = line;
+        anrProcess_ = message.mid( 7 ).section( ' ', 0, 0 );
+        anrPid_.clear();
+        anrReason_.clear();
+        addKeyLine( &anr_, line, text );
+        return;
+    }
+    if ( inAnr_ && tag == "ActivityManager" ) {
+        anrLast_ = line;
+        if ( message.startsWith( "PID: " ) )
+            anrPid_ = message.mid( 5 ).trimmed();
+        else if ( message.startsWith( "Reason: " ) )
+            anrReason_ = message.mid( 8 ).trimmed();
+        else if ( message.startsWith( "Load: " ) )
+            setDetail( &anr_, k( "CPU 부하 (1, 5, 15분 평균)" ), message.mid( 6 ), line );
+        else if ( !message.contains( "CPU usage" ) && !message.contains( "% " ) )
+            return;
+        if ( anr_.keyLines.size() < 20 )
+            addKeyLine( &anr_, line, text );
+        return;
+    }
+    if ( tag == "lmkd" || tag == "lowmemorykiller" ) {
+        addKill( line, text, message );
+        return;
+    }
 
     if ( tag.compare( "watchdog", Qt::CaseInsensitive ) == 0 ) {
         static const QRegularExpression killing( "WATCHDOG KILLING SYSTEM PROCESS: (.*)$" );
@@ -712,7 +917,7 @@ void FaultDetector::addLogcat( qint64 line, const QString& text )
     fault.meaning << k( "다른 스레드가 lock을 오래 잡고 있어 기다렸습니다. 결국 lock을 얻었으므로 deadlock은 아니지만, 반복되면 ANR이나 "
             "watchdog의 원인이 될 수 있습니다. 단말이 잠들었거나 앱이 정지(freeze)된 시간이 포함되었을 수도 있습니다." );
     const QString owner = lock.captured( 1 ) + " (" + lock.captured( 2 ) + ")";
-    fault.locks << Fault::Lock{ "tid " + match.captured( 1 ), k( "monitor (이름은 로그에 없음)" ),
+    fault.locks << Fault::Lock{ "tid " + match.captured( 2 ), k( "monitor (이름은 로그에 없음)" ),
         method( lock.captured( 6 ) ), {}, {}, owner, line }
         << Fault::Lock{ owner, {}, {}, k( "같은 monitor" ),
             // (the file and the line are not always known)
@@ -900,9 +1105,17 @@ void FaultDetector::closeProcess()
     // The same traces can be in several sections
     const QString key = process_ + processTime_;
     if ( !processTime_.isEmpty() && !threads_.isEmpty() ) {
-        if ( seen_.contains( key ) )
+        if ( seen_.contains( key ) ) {
             threads_.clear();
+            anrTraces_ = -1;
+        }
         seen_ << key;
+    }
+
+    // Only the first process is the one which did not answer
+    if ( anrTraces_ >= 0 && !threads_.isEmpty() ) {
+        addAnrTraces();
+        anrTraces_ = -1;
     }
 
     // Position of the thread which has the lock each one waits for
@@ -1040,6 +1253,531 @@ void FaultDetector::addLockFault( const QList<int>& members, bool cycle )
 }
 
 //
+// Crashes and ANR
+//
+
+void FaultDetector::addFault( const Fault& fault, const QString& key, int rank, const QString& time )
+{
+    // The buffers of logcat can have the same line
+    const QString copy = key + QString::number( rank ) + fault.keyLines.value( 0 ).second;
+    if ( rank == 0 && seen_.contains( copy ) )
+        return;
+    seen_ << copy;
+    if ( !time.isEmpty() )
+        dumpTimes_.insert( faults_.size(), time );
+    keys_.insert( faults_.size(), Key{ key, rank } );
+    faults_ << fault;
+}
+
+void FaultDetector::startCrash( qint64 line, const QString& text, bool raw )
+{
+    closeCrash();
+    inCrash_ = true;
+    crashRaw_ = raw;
+    crash_ = Fault();
+    crash_.kind = Fault::Crash;
+    crash_.line = crashLast_ = line;
+    crashPid_.clear();
+    crashProcess_.clear();
+    crashTime_ = raw ? text.left( 19 ) : QString();
+    exceptions_.clear();
+    addKeyLine( &crash_, line, text );
+}
+
+void FaultDetector::readCrash( qint64 line, const QString& text, const QString& message )
+{
+    static const QRegularExpression process( "^Process: ([^,]+)(?:, PID: (\\d+))?" );
+    static const QRegularExpression exception( "^(Caused by: )?((?:[\\w$]+\\.)+[\\w$]+(?::.*)?)$" );
+
+    crashLast_ = line;
+    const QString trimmed = message.trimmed();
+    auto match = process.match( trimmed );
+    if ( match.hasMatch() ) {
+        crashProcess_ = match.captured( 1 );
+        if ( match.capturedLength( 2 ) > 0 )
+            crashPid_ = match.captured( 2 );
+    }
+    else if ( trimmed.startsWith( "PID: " ) ) {
+        crashPid_ = trimmed.mid( 5 );
+    }
+    else if ( trimmed.startsWith( "at " ) && !exceptions_.isEmpty() ) {
+        const QString frame = trimmed.mid( 3 );
+        if ( crash_.stack.size() < MAX_STACK )
+            crash_.stack << frame;
+        QString& location = exceptions_.last().location;
+        if ( !location.isEmpty() || isPlatformFrame( frame ) )
+            return;
+        location = frame;
+    }
+    else {
+        match = exception.match( trimmed );
+        // (a message can have several lines)
+        if ( !match.hasMatch() || ( !exceptions_.isEmpty() && match.capturedLength( 1 ) == 0 ) )
+            return;
+        exceptions_ << Exception{ match.captured( 2 ), QString() };
+        if ( crash_.stack.size() < MAX_STACK )
+            crash_.stack << trimmed;
+    }
+    addKeyLine( &crash_, line, text );
+}
+
+void FaultDetector::closeCrash()
+{
+    if ( !inCrash_ )
+        return;
+    inCrash_ = false;
+    if ( exceptions_.isEmpty() )
+        return;
+
+    // SystemServer has no name in its message
+    const bool system = crash_.keyLines.first().second.contains( QRegularExpression( "IN SYSTEM PROCESS|system_server_crash" ) );
+    if ( crashProcess_.isEmpty() )
+        crashProcess_ = system ? "system_server" : k( "앱" );
+    const Exception& cause = exceptions_.last();
+    const auto name = []( const QString& text ) {
+        return text.section( ':', 0, 0 ).section( '.', -1 ); };
+    crash_.title = crashProcess_ + ": " + name( cause.text )
+        + ( cause.text.contains( ": " ) ? " - " + cause.text.section( ": ", 1 ).left( 150 ) : QString() );
+    crash_.meaning << ( system ?
+            k( "system_server가 처리하지 못한 예외로 종료되었습니다. 화면이 꺼졌다가 부팅 애니메이션부터 다시 시작한 것처럼 "
+                "보입니다(soft reboot)." ) :
+            k( "%1가 처리하지 못한 예외로 종료되었습니다." ).arg( crashProcess_ ) );
+    if ( !explain( EXCEPTIONS, cause.text, &crash_ ) )
+        crash_.checks << k( "예외 메시지와 아래 위치의 코드를 확인하세요." );
+    if ( exceptions_.size() > 1 )
+        crash_.meaning << k( "처음 보이는 예외는 %1이고, 실제 원인은 마지막 'Caused by'의 %2입니다." )
+            .arg( name( exceptions_.first().text ), name( cause.text ) );
+
+    QString location = cause.location;
+    for ( int i = exceptions_.size() - 1; i >= 0 && location.isEmpty(); --i )
+        location = exceptions_[i].location;
+    setDetail( &crash_, k( "프로세스" ), crashProcess_ + ( crashPid_.isEmpty() ? QString() :
+                " (pid " + crashPid_ + ")" ), crash_.line );
+    setDetail( &crash_, k( "예외" ), cause.text, crash_.line );
+    setDetail( &crash_, k( "발생 위치 (platform이 아닌 첫 함수)" ), location, crash_.line );
+    addOnce( &crash_.modules, javaModule( location ) );
+    if ( crash_.modules.isEmpty() )
+        crash_.modules << crashProcess_;
+    if ( location.isEmpty() )
+        crash_.meaning << k( "stack에 앱의 코드가 없습니다. framework가 앱의 상태를 검사하다가 발생시킨 예외일 수 있습니다." );
+    crash_.ranges << qMakePair( qMax<qint64>( 0, crash_.line - LINES_BEFORE ), crashLast_ + 5 );
+    addFault( crash_, "crash" + crashPid_, crashRaw_ ? 2 : 0, crashTime_ );
+}
+
+void FaultDetector::startNative( qint64 line, const QString& text, bool raw )
+{
+    closeNative();
+    inNative_ = true;
+    nativeRaw_ = raw;
+    nativeTrace_ = true;
+    native_ = Fault();
+    native_.kind = Fault::NativeCrash;
+    native_.line = nativeLast_ = line;
+    nativePid_.clear();
+    nativeProcess_.clear();
+    nativeTime_.clear();
+    signal_.clear();
+    signalCode_.clear();
+    signalAddress_.clear();
+    abortMessage_.clear();
+    nativeFrames_.clear();
+    addKeyLine( &native_, line, text );
+}
+
+void FaultDetector::readNative( qint64 line, const QString& text, const QString& message )
+{
+    static const QRegularExpression fatal( "^Fatal signal \\d+ \\(\\w+\\).* in tid (\\d+) \\((.*?)\\), pid (\\d+) \\((.*?)\\)" );
+    static const QRegularExpression signal( "signal \\d+ \\((\\w+)\\), code -?\\d+ \\((\\w+)[^)]*\\)(?:, fault addr (0x[0-9a-f]+|[0-9a-f]+))?" );
+    static const QRegularExpression process( "^pid: (\\d+), tid: (\\d+), name: (.*?)\\s+>>> (.*) <<<" );
+    static const QRegularExpression frame( "^#(\\d+)\\s+pc\\s+[0-9a-f]+\\s+(\\S+)(?:\\s+\\(offset [^)]*\\))?"
+            "(?:\\s+\\((?!BuildId)(.*)\\+\\d+\\))?" );
+
+    const QString trimmed = message.trimmed();
+    bool key = false;
+    auto match = process.match( trimmed );
+    if ( match.hasMatch() ) {
+        // Several processes can crash at the same time
+        if ( !nativePid_.isEmpty() && nativePid_ != match.captured( 1 ) )
+            startNative( line, text, nativeRaw_ );
+        nativePid_ = match.captured( 1 );
+        nativeProcess_ = match.captured( 4 );
+        setDetail( &native_, k( "스레드" ), match.captured( 3 ) + " (tid " + match.captured( 2 ) + ")", line );
+        key = true;
+    }
+    match = fatal.match( trimmed );
+    if ( match.hasMatch() ) {
+        nativePid_ = match.captured( 3 );
+        nativeProcess_ = match.captured( 4 );
+        setDetail( &native_, k( "스레드" ), match.captured( 2 ) + " (tid " + match.captured( 1 ) + ")", line );
+    }
+    nativeLast_ = line;
+    match = signal.match( trimmed );
+    if ( match.hasMatch() ) {
+        signal_ = match.captured( 1 );
+        signalCode_ = match.captured( 2 );
+        if ( match.capturedLength( 3 ) > 0 )
+            signalAddress_ = match.captured( 3 );
+        key = true;
+    }
+    else if ( trimmed.startsWith( "Abort message: " ) ) {
+        abortMessage_ = trimmed.mid( 15 );
+        setDetail( &native_, "Abort message", abortMessage_, line );
+        key = true;
+    }
+    else if ( trimmed.startsWith( "Cause: " ) ) {
+        setDetail( &native_, "Cause", trimmed.mid( 7 ), line );
+        key = true;
+    }
+    else if ( trimmed.startsWith( "Timestamp: " ) ) {
+        nativeTime_ = trimmed.mid( 11 );
+    }
+    else if ( trimmed.startsWith( "--- --- ---" ) ) {
+        // (the other threads)
+        nativeTrace_ = false;
+    }
+    else if ( nativeTrace_ ) {
+        match = frame.match( trimmed );
+        if ( match.hasMatch() ) {
+            if ( match.captured( 1 ).toInt() < nativeFrames_.size() ) {
+                nativeTrace_ = false;
+            }
+            else if ( nativeFrames_.size() < MAX_STACK ) {
+                nativeFrames_ << Frame{ match.captured( 3 ), match.captured( 2 ).section( '/', -1 ) };
+                native_.stack << trimmed;
+                key = true;
+            }
+        }
+    }
+    if ( key )
+        addKeyLine( &native_, line, text );
+}
+
+void FaultDetector::closeNative()
+{
+    if ( !inNative_ )
+        return;
+    inNative_ = false;
+    if ( signal_.isEmpty() )
+        return;
+
+    // The libraries of the system are often only used to stop
+    static const QRegularExpression generic( "^(?:libc|libc\\+\\+|libart|libartbase|libdl|libm|libbase|liblog|libutils|libbinder"
+            "|libhidlbase|libandroid_runtime|libnativehelper|linker(?:64)?|\\[vdso\\]|app_process(?:64|32)?|boot[\\w-]*"
+            "|libclang_rt[\\w.-]*|<\\w+>)(?:\\.so|\\.oat)?$" );
+    Frame suspect;
+    for ( const Frame& frame : nativeFrames_ ) {
+        if ( generic.match( frame.module ).hasMatch() )
+            continue;
+        if ( suspect.module.isEmpty() )
+            suspect = frame;
+        if ( native_.modules.size() < 3 )
+            addOnce( &native_.modules, frame.module );
+    }
+
+    if ( nativeProcess_.isEmpty() )
+        nativeProcess_ = k( "프로세스" );
+    native_.title = nativeProcess_ + ": " + signal_ + " (" + signalCode_ + ")"
+        + ( suspect.module.isEmpty() ? QString() : " - " + suspect.module
+            + ( suspect.function.isEmpty() ? QString() : " " + suspect.function ) );
+    native_.meaning << k( "%1의 native(C/C++) 코드에서 오류가 발생하여 종료되었습니다." ).arg( nativeProcess_ );
+    explain( SIGNALS, signal_, &native_ );
+    bool valid = false;
+    const quint64 address = signalAddress_.toULongLong( &valid, 16 );
+    if ( signal_ == "SIGSEGV" && valid && address < 0x1000 )
+        native_.meaning << k( "접근한 주소가 거의 0(0x%1)이므로 NULL 포인터를 사용한 것입니다." ).arg( address, 0, 16 );
+    else if ( signalCode_ == "SEGV_MAPERR" )
+        native_.meaning << k( "그 주소에는 메모리가 없습니다. 해제된 메모리이거나 깨진 포인터일 수 있습니다." );
+    else if ( signalCode_ == "SEGV_ACCERR" )
+        native_.meaning << k( "메모리는 있지만 권한이 없습니다. 읽기 전용 메모리에 썼거나 stack이 넘쳤을 수 있습니다." );
+    else if ( signalCode_.startsWith( "SEGV_MTE" ) )
+        native_.meaning << k( "메모리 검사(MTE)가 해제된 메모리 사용이나 범위 초과를 발견했습니다." );
+    if ( abortMessage_.contains( QRegularExpression( "Scudo|heap corruption|FORTIFY|invalid address" ) ) )
+        native_.meaning << k( "메모리 검사가 깨진 메모리나 잘못된 해제를 발견했습니다. 표시된 위치보다 앞에서 문제가 생겼을 수 있습니다." );
+    if ( !suspect.module.isEmpty() )
+        native_.meaning << k( "시스템 라이브러리를 제외하면 %1에서 발생했습니다." ).arg( suspect.module );
+    else if ( nativeFrames_.isEmpty() )
+        native_.meaning << k( "backtrace가 없어 어느 함수인지는 알 수 없습니다. tombstone 파일(/data/tombstones)을 확인하세요." );
+    if ( !nativeFrames_.isEmpty() )
+        native_.checks << k( "symbol이 있는 .so와 ndk-stack이나 addr2line을 사용하면 소스 줄을 알 수 있습니다. BuildId가 같은지 확인하세요." );
+    if ( native_.modules.isEmpty() )
+        native_.modules << nativeProcess_;
+
+    setDetail( &native_, k( "프로세스" ), nativeProcess_ + " (pid " + nativePid_ + ")", native_.line );
+    setDetail( &native_, k( "접근한 주소" ), signalAddress_, native_.line );
+    native_.ranges << qMakePair( qMax<qint64>( 0, native_.line - LINES_BEFORE ),
+            qMin( nativeLast_, native_.line + MAX_CRASH_LINES ) + 5 );
+    // (the frames can be in another place)
+    addFault( native_, "native" + nativePid_, nativeRaw_ ? 2 : nativeFrames_.isEmpty() ? 1 : 0, nativeTime_ );
+}
+
+void FaultDetector::closeAnr()
+{
+    if ( !inAnr_ )
+        return;
+    inAnr_ = false;
+
+    anr_.title = anrProcess_ + ": " + ( anrReason_.isEmpty() ? k( "응답 없음" ) : anrReason_.left( 200 ) );
+    anr_.meaning << k( "%1가 제한 시간 안에 응답하지 않았습니다(ANR). 보통 main thread가 막혀 있을 때 발생합니다." ).arg( anrProcess_ );
+    explain( ANR_REASONS, anrReason_, &anr_ );
+    setDetail( &anr_, k( "이유" ), anrReason_, anr_.line );
+    addOnce( &anr_.modules, anrProcess_ );
+    anr_.ranges << qMakePair( qMax<qint64>( 0, anr_.line - LINES_BEFORE ), anrLast_ + 5 );
+    addFault( anr_, "anr" + anrPid_, 0 );
+}
+
+// The threads of the process are known
+void FaultDetector::addAnrTraces()
+{
+    static const QRegularExpression pid( "pid (\\d+)\\)?$" );
+    Fault fault;
+    fault.kind = Fault::Anr;
+    fault.line = anrTraces_;
+    const QString name = process_.section( " (pid", 0, 0 );
+    fault.title = name + ": " + anrSubject_.left( 200 );
+    fault.meaning << k( "%1가 제한 시간 안에 응답하지 않았습니다(ANR). 보통 main thread가 막혀 있을 때 발생합니다." ).arg( name );
+    explain( ANR_REASONS, anrSubject_, &fault );
+    addOnce( &fault.modules, name );
+    addKeyLine( &fault, anrTraces_, "Subject: " + anrSubject_ );
+
+    const Thread* main = nullptr;
+    for ( const Thread& thread : threads_ )
+        if ( thread.name == "main" || thread.tid == 1 ) {
+            main = &thread;
+            break;
+        }
+    if ( main ) {
+        fault.stack = main->frames.mid( 0, MAX_STACK );
+        fault.ranges << qMakePair( anrTraces_, anrTraces_ + 12 ) << qMakePair( main->first, main->last );
+        addKeyLine( &fault, main->first, "\"" + main->name + "\" tid=" + QString::number( main->tid ) + " " + main->state );
+        const QString top = main->frames.mid( 0, 6 ).join( "\n" );
+        QString app;
+        for ( const QString& frame : main->frames )
+            if ( app.isEmpty() && !isPlatformFrame( frame ) )
+                app = frame;
+        QString state;
+        if ( main->waitLine >= 0 ) {
+            QString holder;
+            for ( const Thread& thread : threads_ )
+                if ( thread.tid == main->holder )
+                    holder = "\"" + thread.name + "\" tid=" + QString::number( thread.tid );
+            state = k( "lock을 기다리는 중" ) + ( holder.isEmpty() ? QString() : k( " (%1이 잡고 있음)" ).arg( holder ) );
+            fault.meaning << k( "main thread가 다른 스레드가 잡은 lock을 기다리고 있었습니다. 같은 프로세스의 Deadlock 항목에 lock의 "
+                    "위치가 있습니다." );
+            fault.locks << Fault::Lock{ "\"main\" tid=" + QString::number( main->tid ),
+                main->waitClass + " <" + main->waitAddress + ">", main->waitLocation, {}, {}, holder, main->waitLine };
+            addKeyLine( &fault, main->waitLine, "  at " + main->waitLocation + "  - waiting to lock <"
+                    + main->waitAddress + "> (a " + main->waitClass + ")" );
+            app = main->waitLocation;
+        }
+        else if ( top.contains( "BinderProxy.transact" ) ) {
+            state = k( "binder로 다른 프로세스를 호출하고 답을 기다리는 중" );
+            fault.meaning << k( "main thread가 다른 프로세스의 답을 기다리고 있었습니다. 호출받은 프로세스가 늦은 것이 원인일 수 있습니다." );
+            fault.checks << k( "호출받은 프로세스의 같은 시각 stack을 확인하고, 이 호출을 main thread 밖으로 옮길 수 있는지 확인하세요." );
+        }
+        else if ( top.contains( "MessageQueue.next" ) ) {
+            state = k( "할 일을 기다리는 중 (idle)" );
+            fault.meaning << k( "stack을 저장할 때 main thread는 이미 쉬고 있었습니다. 막혔던 작업이 그 전에 끝났거나, 다른 스레드의 "
+                    "처리(goAsync 등)를 기다렸거나, 단말 전체가 느렸을 수 있습니다. 이 stack은 원인이 아닙니다." );
+            fault.checks << k( "ANR 직전의 CPU 사용량과 Slow dispatch/Slow delivery 로그를 확인하세요." );
+            app.clear();
+        }
+        else if ( top.contains( "Object.wait" ) || top.contains( ".park" ) || top.contains( "Thread.sleep" ) ) {
+            state = k( "다른 스레드의 신호를 기다리는 중 (wait/sleep)" );
+            fault.meaning << k( "main thread가 다른 스레드의 결과나 정해진 시간을 기다리고 있었습니다." );
+        }
+        else {
+            state = k( "실행 중 또는 I/O 중 (%1)" ).arg( main->state );
+            fault.meaning << k( "main thread가 stack의 맨 위 함수를 처리하고 있었습니다. 오래 걸리는 계산, 파일, 데이터베이스 작업일 수 "
+                    "있습니다." );
+        }
+        setDetail( &fault, k( "main thread" ), state, main->first );
+        setDetail( &fault, k( "main thread의 위치" ), app, main->first );
+        addOnce( &fault.modules, javaModule( app ) );
+    }
+    const QString id = pid.match( process_ ).captured( 1 );
+    addFault( fault, "anr" + id, 2, processTime_ );
+}
+
+void FaultDetector::addEvent( qint64 line, const QString& text, const QString& tag, const QString& message )
+{
+    // User, pid, process, flags, then what depends on the event
+    static const QRegularExpression event( "^\\[\\d+,(\\d+),([^,]*),-?\\d+,(.*)\\]$" );
+    const auto match = event.match( message );
+    if ( !match.hasMatch() )
+        return;
+    const QString name = match.captured( 2 );
+    const QString rest = match.captured( 3 );
+    Fault fault;
+    fault.line = line;
+    fault.keyLines << qMakePair( line, text );
+    fault.ranges << qMakePair( qMax<qint64>( 0, line - LINES_BEFORE ), line + 10 );
+    fault.modules << name;
+    if ( tag == "am_anr" ) {
+        fault.kind = Fault::Anr;
+        fault.title = name + ": " + rest.left( 200 );
+        fault.meaning << k( "%1가 제한 시간 안에 응답하지 않았습니다(ANR). 보통 main thread가 막혀 있을 때 발생합니다." ).arg( name );
+        explain( ANR_REASONS, rest, &fault );
+        fault.checks << k( "이 줄에는 stack이 없습니다. /data/anr의 파일을 확인하세요." );
+        addFault( fault, "anr" + match.captured( 1 ), 1 );
+        return;
+    }
+    const bool native = rest.startsWith( "Native crash" );
+    fault.kind = native ? Fault::NativeCrash : Fault::Crash;
+    fault.title = name + ": " + ( native ? rest.section( ',', 0, 1 ) : rest.section( ',', 0, 0 ).section( '.', -1 )
+            + " - " + rest.section( ',', 1, -1 ).left( 150 ) );
+    fault.meaning << k( "%1가 비정상 종료되었습니다(crash)." ).arg( name );
+    if ( !native )
+        explain( EXCEPTIONS, rest.section( ',', 0, 0 ), &fault );
+    fault.checks << k( "이 줄에는 stack이 없습니다. 같은 시각의 AndroidRuntime이나 DEBUG 로그를 확인하세요." );
+    addFault( fault, ( native ? "native" : "crash" ) + match.captured( 1 ), 1 );
+}
+
+void FaultDetector::addKill( qint64 line, const QString& text, const QString& message )
+{
+    static const QRegularExpression regexp( "^(?:Reclaim|Kill) '(.+?)' \\((\\d+)\\).*oom_score_adj (-?\\d+)(?:.*?to free (\\d+)kB)?" );
+    // Kernel, when lmkd could not do it
+    static const QRegularExpression kernel_regexp( "[Kk]illed process (\\d+) \\((.+?)\\)(?:.*?anon-rss:(\\d+)kB)?(?:.*oom_score_adj:(-?\\d+))?" );
+    QString name;
+    QString size;
+    int score = 0;
+    auto match = regexp.match( message );
+    const bool kernel = !match.hasMatch();
+    if ( !kernel ) {
+        name = match.captured( 1 ) + " (pid " + match.captured( 2 ) + ")";
+        score = match.captured( 3 ).toInt();
+        size = match.captured( 4 );
+    }
+    else {
+        match = kernel_regexp.match( message );
+        if ( !match.hasMatch() )
+            return;
+        name = match.captured( 2 ) + " (pid " + match.captured( 1 ) + ")";
+        score = match.captured( 4 ).toInt();
+        size = match.captured( 3 );
+    }
+    if ( ( !kernel && score >= CACHED_SCORE ) || seen_.contains( "kill" + text ) )
+        return;
+    seen_ << "kill" + text;
+
+    if ( kills_.line < 0 ) {
+        kills_.kind = Fault::LowMemory;
+        kills_.line = line;
+        kills_.ranges << qMakePair( qMax<qint64>( 0, line - LINES_BEFORE ), line + 10 );
+        kills_.count = 0;
+    }
+    ++kills_.count;
+    lowestScore_ = qMin( lowestScore_, score );
+    addKeyLine( &kills_, line, text );
+    if ( kills_.details.size() < MAX_KEY_LINES )
+        kills_.details << Fault::Detail{ name, k( "%1, oom_score_adj %2%3%4" ).arg( score <= 0 ? k( "화면에 표시 중이거나 시스템 프로세스" ) :
+                    score <= PERCEPTIBLE_SCORE ? k( "사용자가 알 수 있는 앱" ) : k( "최근 앱이나 서비스" ) ).arg( score )
+                .arg( size.isEmpty() ? QString() : ", " + QString::number( size.toLongLong() / 1024 ) + "MB",
+                    kernel ? k( ", 커널이 종료" ) : QString() ), line };
+    addOnce( &kills_.modules, name.section( " (pid", 0, 0 ) );
+}
+
+void FaultDetector::mergeFaults()
+{
+    QList<int> removed;
+    for ( auto i = keys_.cbegin(); i != keys_.cend(); ++i ) {
+        const Fault& fault = faults_[i.key()];
+        // The best place where the same problem is described
+        int best = -1;
+        for ( auto other = keys_.cbegin(); other != keys_.cend(); ++other ) {
+            const LineTime& time = faults_[other.key()].time;
+            if ( other->name == i->name && other->rank < i->rank
+                    && ( !time.valid || !fault.time.valid
+                        || qAbs( time.wall - fault.time.wall ) <= MAX_SAME_TIME )
+                    && ( best < 0 || other->rank < keys_[best].rank ) )
+                best = other.key();
+        }
+        if ( best < 0 )
+            continue;
+        removed << i.key();
+        if ( i->rank < 2 )
+            continue;
+
+        Fault& target = faults_[best];
+        const bool same_file = target.file == fault.file;
+        for ( const QString& text : fault.meaning )
+            addOnce( &target.meaning, text );
+        for ( const QString& text : fault.checks )
+            addOnce( &target.checks, text );
+        for ( const QString& text : fault.modules )
+            addOnce( &target.modules, text );
+        for ( const Fault::Detail& detail : fault.details )
+            setDetail( &target, detail.name, detail.value, same_file ? detail.line : -1 );
+        if ( target.stack.isEmpty() )
+            target.stack = fault.stack;
+        for ( Fault::Lock lock : fault.locks ) {
+            lock.line = same_file ? lock.line : -1;
+            target.locks << lock;
+        }
+        if ( same_file ) {
+            target.keyLines << fault.keyLines;
+            target.ranges << fault.ranges;
+            std::sort( target.ranges.begin(), target.ranges.end() );
+        }
+        setDetail( &target, k( "자세한 기록" ), ( same_file ? "L" : fault.file + ":" )
+                + QString::number( fault.line + 1 ), same_file ? fault.line : -1 );
+    }
+    std::sort( removed.begin(), removed.end() );
+    while ( !removed.isEmpty() )
+        faults_.removeAt( removed.takeLast() );
+    keys_.clear();
+}
+
+void FaultDetector::startFile( const QString& name )
+{
+    closeAll();
+    for ( ; fileStart_ < faults_.size(); ++fileStart_ )
+        faults_[fileStart_].file = file_;
+    file_ = name;
+}
+
+void FaultDetector::closeAll()
+{
+    closeIncident();
+    closeWatchdog();
+    closeProcess();
+    closeCrash();
+    closeNative();
+    closeAnr();
+    anrTraces_ = -1;
+}
+
+QStringList addAnrFiles( FaultDetector* detector, const QString& log_file,
+        const std::function<bool()>& interrupted )
+{
+    static const qint64 MAX_SIZE = 50 * 1024 * 1024;
+    static const int MAX_FILES = 20;
+
+    QStringList used;
+    if ( !detector->isDumpState() )
+        return used;
+    const QFileInfo log( log_file );
+    // The most recent ones first, as their name is a date
+    const QStringList names = log.absoluteDir().entryList( { "anr_*" }, QDir::Files,
+            QDir::Name | QDir::Reversed );
+    for ( const QString& name : names ) {
+        QFile file( log.absoluteDir().filePath( name ) );
+        if ( interrupted() || used.size() >= MAX_FILES )
+            break;
+        if ( name == log.fileName() || file.size() > MAX_SIZE || !file.open( QIODevice::ReadOnly ) )
+            continue;
+        used << name;
+        detector->startFile( name );
+        for ( qint64 line = 0; !file.atEnd() && !interrupted(); ++line ) {
+            QByteArray text = file.readLine();
+            while ( text.endsWith( '\n' ) || text.endsWith( '\r' ) )
+                text.chop( 1 );
+            detector->addLine( line, QString::fromUtf8( text ) );
+        }
+    }
+    return used;
+}
+
+//
 // Others
 //
 
@@ -1070,9 +1808,20 @@ void FaultDetector::addReset( qint64 line, const QString& text )
 
 void FaultDetector::finish( const LineClock& clock )
 {
-    closeIncident();
-    closeWatchdog();
-    closeProcess();
+    // (the reasons of the start are in the log itself)
+    startFile( QString() );
+
+    if ( kills_.line >= 0 ) {
+        kills_.certain = lowestScore_ <= PERCEPTIBLE_SCORE;
+        kills_.title = k( "메모리 부족으로 사용 중이던 프로세스 %1개 종료" ).arg( kills_.count );
+        kills_.count = 1;
+        kills_.meaning << k( "단말의 메모리가 부족하여 백그라운드 앱만으로 해결되지 않고, 사용 중이던 프로세스까지 종료했습니다. 앱이 오류 "
+                "없이 갑자기 꺼지거나 처음부터 다시 시작한 것처럼 보일 수 있습니다." );
+        kills_.meaning << k( "oom_score_adj가 낮을수록 중요한 프로세스입니다(0: 화면에 표시 중, 100~200: 사용자가 알 수 있음). 900 이상인 "
+                "백그라운드 앱의 종료는 정상이므로 표시하지 않습니다." );
+        kills_.checks << k( "같은 시각의 meminfo에서 메모리를 많이 쓰는 프로세스와, 시간이 갈수록 늘어나는 프로세스(누수)를 확인하세요." );
+        faults_ << kills_;
+    }
 
     // The reason of the last start, if nothing else says it
     static const QRegularExpression bad( "panic|watchdog|wdt|\\bdog\\b", QRegularExpression::CaseInsensitiveOption );
@@ -1102,9 +1851,12 @@ void FaultDetector::finish( const LineClock& clock )
         std::sort( fault.keyLines.begin(), fault.keyLines.end() );
     }
 
+    mergeFaults();
+
     // What is certain first, then in the order of the log
     std::stable_sort( faults_.begin(), faults_.end(), []( const Fault& a, const Fault& b ) {
-        return a.certain != b.certain ? a.certain : a.line < b.line; } );
+        return a.certain != b.certain ? a.certain :
+            a.file != b.file ? a.file < b.file : a.line < b.line; } );
 }
 
 //
@@ -1113,7 +1865,11 @@ void FaultDetector::finish( const LineClock& clock )
 
 QString FaultReport::toHtml( const Fault& fault, int number, bool links )
 {
-    const auto reference = [links]( qint64 line ) {
+    const auto reference = [links, &fault]( qint64 line ) {
+        if ( line < 0 )
+            return QString();
+        if ( !fault.file.isEmpty() )
+            return ( fault.file + ":" + QString::number( line + 1 ) ).toHtmlEscaped();
         const QString text = "L" + QString::number( line + 1 );
         return links ? QString( "<a href=\"line:%1\">%2</a>" ).arg( line ).arg( text ) : text;
     };
@@ -1181,7 +1937,7 @@ QString FaultReport::toMarkdown() const
         const Fault& fault = faults[i];
         text += QString( "# F%1. [%2] %3\n\n" ).arg( QString::number( i + 1 ), fault.kindName(), fault.title )
             + "- " + ( fault.certain ? k( "로그에서 확인됨" ) : k( "의심" ) )
-            + QString( ", L%1 " ).arg( fault.line + 1 ) + fault.timeText() + "\n";
+            + ", " + fault.lineText() + " " + fault.timeText() + "\n";
         for ( const QString& meaning : fault.meaning )
             text += "- " + meaning + "\n";
         if ( !fault.modules.isEmpty() )
@@ -1226,6 +1982,11 @@ QString FaultReport::prompt( const Fault& fault )
         "- Which threads or tasks wait for which locks, who has them, and where (function, file and line) each lock "
         "is wanted and was taken. Say clearly whether there is a real cycle or only a long wait.\n"
         "- The suspected modules, and the order in which the locks are taken.\n" :
+        fault.kind == Fault::Crash || fault.kind == Fault::NativeCrash ?
+        "- What the code was doing, what the exception or the signal means, and the function, file and line where it "
+        "happened.\n- The most likely cause and the suspected module.\n" :
+        fault.kind == Fault::LowMemory ?
+        "- Which processes were killed, how important they were for the user, and what used the memory.\n" :
         "- What was stuck (thread, CPU), since when, and what it was waiting for.\n"
         "- The suspected modules. If a lock is involved, who has it and where it was taken.\n";
     return QString(

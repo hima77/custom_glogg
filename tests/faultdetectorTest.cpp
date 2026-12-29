@@ -1,6 +1,7 @@
 #include <QDir>
 #include <QFile>
 #include <QStringList>
+#include <QTemporaryDir>
 
 #include "gmock/gmock.h"
 
@@ -308,4 +309,195 @@ TEST( FaultReportTest, ContentIsEscapedAndSaved ) {
     ASSERT_TRUE( QFile::exists( directory + "/faults.html" ) );
     ASSERT_TRUE( QFile::exists( directory + "/faults.md" ) );
     QDir( directory ).removeRecursively();
+}
+
+namespace {
+// Lines of logcat of the same process
+QString logcat( const char* time, int pid, const char* tag, const QStringList& messages )
+{
+    QString text;
+    for ( const QString& message : messages )
+        text += QString( "12-26 %1.000 10100 %2 %2 E %3: %4\n" ).arg( time ).arg( pid ).arg( tag, message );
+    return text;
+}
+const QStringList JAVA_CRASH = {
+    "FATAL EXCEPTION: main",
+    "Process: com.example.app, PID: 1234",
+    "java.lang.RuntimeException: Unable to start activity ComponentInfo{com.example.app/.Main}",
+    "\tat android.app.ActivityThread.performLaunchActivity(ActivityThread.java:4000)",
+    "Caused by: java.lang.NullPointerException: Attempt to invoke virtual method on a null object reference",
+    "\tat android.widget.TextView.setText(TextView.java:10)",
+    "\tat com.example.app.UsbScreen.show(UsbScreen.java:42)",
+    "\tat com.example.app.Main.onCreate(Main.java:20)",
+    "\t... 11 more" };
+}
+
+TEST( FaultDetectorTest, JavaCrashGivesTheCause ) {
+    const QString crash = logcat( "10:00:00", 1234, "AndroidRuntime", JAVA_CRASH );
+    // The other buffers have it too
+    const auto faults = detect( crash.section( '\n', 0, 3 ) + "\n"
+            + logcat( "10:00:00", 99, "AndroidRuntime", { "Shutting down VM" } )
+            + crash.section( '\n', 4 ) + "------ EVENT LOG ------\n"
+            "12-26 10:00:00.010  1000  1500  1600 I am_crash: [0,1234,com.example.app,550026822,"
+            "java.lang.NullPointerException,Attempt to invoke, a method,UsbScreen.java,42]\n"
+            "------ CRASH LOG ------\n" + crash );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    const Fault& fault = faults[0];
+    ASSERT_THAT( fault.kind, Eq( Fault::Crash ) );
+    ASSERT_THAT( fault.line, Eq( 0 ) );
+    ASSERT_TRUE( fault.title.startsWith( "com.example.app: NullPointerException - Attempt" ) );
+    ASSERT_THAT( fault.modules, Eq( QStringList{ "UsbScreen" } ) );
+    ASSERT_THAT( detail( fault, "platform" ), Eq( QString( "com.example.app.UsbScreen.show(UsbScreen.java:42)" ) ) );
+    ASSERT_TRUE( fault.meaning.join( "" ).contains( "RuntimeException" ) );
+}
+
+TEST( FaultDetectorTest, CrashIsFoundInTheEventsOrTheDropbox ) {
+    auto faults = detect( "12-26 10:00:00.010  1000  1500  1600 I am_crash: [0,1234,com.example.app,550026822,"
+            "java.lang.IllegalStateException,a, b,Foo.java,42]\n" );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    ASSERT_THAT( faults[0].kind, Eq( Fault::Crash ) );
+    ASSERT_TRUE( faults[0].title.contains( "IllegalStateException" ) );
+
+    faults = detect( "------ DROPBOX SYSTEM SERVER CRASHES (x) ------\n"
+            "2026-12-25 09:00:00 system_server_crash (text, 900 bytes)\n"
+            "Process: system_server\n\n"
+            "java.lang.IllegalStateException: wrong state\n"
+            "\tat com.android.server.usb.UsbPortManager.update(UsbPortManager.java:7)\n"
+            "------ 0.1s was the duration ------\n" );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    ASSERT_THAT( faults[0].timeText(), Eq( QString( "12-25 09:00:00.000" ) ) );
+    ASSERT_THAT( faults[0].modules, Eq( QStringList{ "UsbPortManager" } ) );
+    ASSERT_TRUE( faults[0].meaning.join( "" ).contains( "soft reboot" ) );
+}
+
+TEST( FaultDetectorTest, NativeCrashGivesTheLibrary ) {
+    const QStringList tombstone = {
+        "*** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***",
+        "pid: 700, tid: 712, name: usb_worker  >>> /vendor/bin/hw/usb-service <<<",
+        "signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0000000000000008",
+        "Cause: null pointer dereference",
+        "backtrace:",
+        "      #00 pc 0000000000012345  /apex/com.android.runtime/lib64/bionic/libc.so (memcpy+20) (BuildId: aa)",
+        "      #01 pc 0000000000023456  /vendor/lib64/libusbhal.so (Usb::queryPorts(int, char*)+120) (BuildId: bb)",
+        "--- --- --- --- ---",
+        "      #00 pc 0000000000034567  /vendor/lib64/libother.so (wait+4)" };
+    const QString text = logcat( "10:00:00", 700, "libc", { "Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), "
+            "fault addr 0x8 in tid 712 (usb_worker), pid 700 (usb-service)" } )
+        + logcat( "10:00:01", 800, "DEBUG", tombstone );
+    const auto faults = detect( text );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    const Fault& fault = faults[0];
+    ASSERT_THAT( fault.kind, Eq( Fault::NativeCrash ) );
+    ASSERT_THAT( fault.modules, Eq( QStringList{ "libusbhal.so" } ) );
+    ASSERT_THAT( fault.stack.size(), Eq( 2 ) );
+    ASSERT_TRUE( fault.title.contains( "Usb::queryPorts" ) ) << fault.title.toStdString();
+    ASSERT_TRUE( fault.meaning.join( "" ).contains( "0x8" ) );
+    ASSERT_THAT( detail( fault, "Cause" ), Eq( QString( "null pointer dereference" ) ) );
+
+    // File of a tombstone
+    ASSERT_THAT( detect( tombstone.join( "\n" ) ).value( 0 ).modules, Eq( QStringList{ "libusbhal.so" } ) );
+
+    // Two processes at the same time
+    const QString other = logcat( "10:00:00", 900, "libc", { "Fatal signal 6 (SIGABRT), code -1 (SI_QUEUE) in tid 900 "
+            "(other), pid 900 (other)" } );
+    ASSERT_THAT( detect( text.section( '\n', 0, 0 ) + "\n" + other + text.section( '\n', 1 ) ).size(), Eq( 2 ) );
+}
+
+namespace {
+const QString ANR_LOGCAT = logcat( "10:00:05", 1500, "ActivityManager", {
+        "ANR in com.example.app (com.example.app/.Main)", "PID: 1234",
+        "Reason: Input dispatching timed out (com.example.app/.Main is not responding. Waited 5000ms)",
+        "Load: 9.1 / 8.0 / 7.5", "  50% 1234/com.example.app: 40% user + 10% kernel" } );
+QString anrTraces( const QString& frames, const char* state = "Native" )
+{
+    return "Subject: Input dispatching timed out\nTimeout: 5000\n\n"
+        "----- pid 1234 at 2026-12-26 10:00:06.000000000+0900 -----\nCmd line: com.example.app\n"
+        + thread( "main", 1, state, frames ) + "----- end 1234 -----\n"
+        "----- pid 1500 at 2026-12-26 10:00:07.000000000+0900 -----\nCmd line: system_server\n"
+        + thread( "main", 1, "Native", "  at android.os.MessageQueue.nativePollOnce(Native method)" );
+}
+const char* const BINDER_FRAMES = "  at android.os.BinderProxy.transactNative(Native method)\n"
+    "  at android.os.BinderProxy.transact(BinderProxy.java:600)\n"
+    "  at com.example.app.UsbScreen.show(UsbScreen.java:42)";
+}
+
+TEST( FaultDetectorTest, AnrUsesTheMainThreadOfTheTraces ) {
+    FaultDetector detector;
+    const auto faults = detect( ANR_LOGCAT
+            + "12-26 10:00:05.010  1000  1500  1600 I am_anr  : [0,1234,com.example.app,550026822,Input dispatching timed out]\n"
+            "------ VM TRACES AT LAST ANR (/data/anr/anr_1) ------\n" + anrTraces( BINDER_FRAMES ), &detector );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    const Fault& fault = faults[0];
+    ASSERT_THAT( fault.kind, Eq( Fault::Anr ) );
+    ASSERT_THAT( fault.line, Eq( 0 ) );
+    ASSERT_TRUE( fault.meaning.join( "" ).contains( "binder" ) || detail( fault, "main thread" ).contains( "binder" ) );
+    ASSERT_THAT( fault.modules, Eq( QStringList{ "com.example.app", "UsbScreen" } ) );
+    ASSERT_THAT( fault.stack.size(), Eq( 3 ) );
+    ASSERT_TRUE( detail( fault, "CPU" ).startsWith( "9.1" ) );
+}
+
+TEST( FaultDetectorTest, IdleMainThreadIsNotTheCause ) {
+    const auto faults = detect( anrTraces( "  at android.os.MessageQueue.nativePollOnce(Native method)\n"
+                "  at android.os.MessageQueue.next(MessageQueue.java:1)\n"
+                "  at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:972)" ) );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    ASSERT_TRUE( detail( faults[0], "main thread" ).contains( "idle" ) );
+    ASSERT_THAT( faults[0].modules, Eq( QStringList{ "com.example.app" } ) );
+    ASSERT_THAT( faults[0].timeText(), Eq( QString( "12-26 10:00:06.000" ) ) );
+}
+
+TEST( FaultDetectorTest, AnrFilesOfTheDirectoryAreUsed ) {
+    QTemporaryDir directory;
+    const auto write = [&directory]( const char* name, const QString& text ) {
+        QFile file( directory.filePath( name ) );
+        file.open( QIODevice::WriteOnly );
+        file.write( text.toUtf8() );
+    };
+    write( "anr_2026-12-26-10-00-06-001", anrTraces( BINDER_FRAMES ) );
+    write( "anr_2026-10-01-10-00-06-001", anrTraces( BINDER_FRAMES ).replace( "2026-12-26", "2026-10-01" ) );
+    write( "other", anrTraces( BINDER_FRAMES ) );
+    const auto never = []() { return false; };
+
+    // Only for a dumpState
+    FaultDetector simple;
+    ASSERT_TRUE( addAnrFiles( &simple, directory.filePath( "log" ), never ).isEmpty() );
+
+    FaultDetector detector;
+    const QStringList lines = ( "------ SYSTEM LOG ------\n" + ANR_LOGCAT ).split( '\n' );
+    for ( int i = 0; i < lines.size(); ++i )
+        detector.addLine( i, lines[i] );
+    ASSERT_THAT( addAnrFiles( &detector, directory.filePath( "log" ), never ).size(), Eq( 2 ) );
+    detector.finish( LineClock() );
+
+    // One completes what is in the log, the other one is much older
+    const auto faults = detector.faults();
+    ASSERT_THAT( faults.size(), Eq( 2 ) );
+    ASSERT_TRUE( faults[0].file.isEmpty() );
+    ASSERT_THAT( faults[0].stack.size(), Eq( 3 ) );
+    ASSERT_THAT( detail( faults[0], QString::fromUtf8( "자세한" ) ), Eq( QString( "anr_2026-12-26-10-00-06-001:1" ) ) );
+    ASSERT_THAT( faults[1].lineText(), Eq( QString( "anr_2026-10-01-10-00-06-001:1" ) ) );
+    // There is no link to a line of another file
+    ASSERT_FALSE( FaultReport::toHtml( faults[1], 1, true ).contains( "href" ) );
+}
+
+TEST( FaultDetectorTest, OnlyTheKillsOfUsedApplicationsMatter ) {
+    const auto kill = []( const char* name, int pid, int score ) {
+        return logcat( "10:00:00", 1119, "lmkd", { QString( "Reclaim '%1' (%2), uid 10303, oom_score_adj %3, state 19(0) to "
+                    "free 74328kB rss, 26872kB anon rss; reason: low watermark is breached" ).arg( name ).arg( pid ).arg( score ) } );
+    };
+    ASSERT_TRUE( detect( kill( "com.cached", 1, 995 ) + kill( "com.cached2", 2, 900 ) ).isEmpty() );
+    auto faults = detect( kill( "com.cached", 1, 995 ) + kill( "com.previous", 2, 700 ) );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    ASSERT_THAT( faults[0].kind, Eq( Fault::LowMemory ) );
+    ASSERT_FALSE( faults[0].certain );
+    ASSERT_THAT( faults[0].modules, Eq( QStringList{ "com.previous" } ) );
+    faults = detect( kill( "com.previous", 2, 700 ) + kill( "com.front", 3, 0 ) );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    ASSERT_TRUE( faults[0].certain );
+    ASSERT_THAT( faults[0].details.size(), Eq( 2 ) );
+
+    faults = detect( "[  100.000000] Out of memory: Killed process 321 (surfaceflinger) total-vm:1kB, anon-rss:20480kB, "
+            "oom_score_adj:-900\n" );
+    ASSERT_THAT( faults.size(), Eq( 1 ) );
+    ASSERT_THAT( faults[0].modules, Eq( QStringList{ "surfaceflinger" } ) );
 }
